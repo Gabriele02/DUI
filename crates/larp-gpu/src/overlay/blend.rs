@@ -67,7 +67,9 @@ impl Drop for View<'_> {
 
 pub(super) fn pass(device: &ID3D12Device) -> Option<&'static Pass> {
     static PASS: OnceLock<Option<Pass>> = OnceLock::new();
-    PASS.get_or_init(|| match Pass::new(device) {
+    static SECONDARY: OnceLock<Option<Pass>> = OnceLock::new();
+    let cache = if crate::fsr_igpu::display_device() == Some(device) { &SECONDARY } else { &PASS };
+    cache.get_or_init(|| match Pass::new(device) {
         Ok(pass) => Some(pass),
         Err(e) => {
             tracing::warn!(error = %e, "overlay: could not create the blend pass");

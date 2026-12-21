@@ -159,6 +159,9 @@ fn prune(p: &mut Paging, retired: &mut Vec<ID3D12Resource>) {
 /// kept alive until the GPU completes the batch.
 pub(crate) unsafe fn execute(queue: &ID3D12CommandQueue, lists: &[Option<ID3D12CommandList>]) {
     gate(queue);
+    if crate::fsr_igpu::execute(queue, lists) {
+        return;
+    }
     // SAFETY: the caller meets ExecuteCommandLists' requirements.
     unsafe { queue.ExecuteCommandLists(lists) };
 }

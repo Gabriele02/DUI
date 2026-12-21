@@ -247,5 +247,15 @@ fn replacements() {
     }
     compile_pending(jobs, &mut failed);
     assert!(failed.is_empty(), "replacement shaders:\n{}", failed.join("\n"));
+    // Match the exact readers shipped with this binary. A portable folder
+    // can still contain older replacements or the user's own shaders.
+    let mut readers = Vec::new();
+    for path in files.iter().filter(|p| p.extension().is_some_and(|e| e == "hlsl")) {
+        if std::fs::read_to_string(path).unwrap().contains("#include \"rt_triangle.hlsli\"") {
+            let dxil = std::fs::read(out.join(path.file_name().unwrap()).with_extension("dxil")).unwrap();
+            readers.push(format!("{:032x}", u128::from_le_bytes(dxil[4..20].try_into().unwrap())));
+        }
+    }
+    println!("cargo:rustc-env=VODKA_RT_READERS={}", readers.join(" "));
     stage_replacements(&out, &built);
 }

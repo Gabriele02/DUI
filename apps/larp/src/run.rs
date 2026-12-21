@@ -112,6 +112,7 @@ pub fn run(
     crate::translate::install_startup_journal(shaders, crate::BUILD_ID);
     // Our replacement shaders, before the title starts.
     larp_hle::modules::d3d12x::shader_replace::open().map_err(anyhow::Error::msg)?;
+    larp_gpu::shader_replace::configure_rt_positions(option_env!("VODKA_RT_READERS").unwrap_or(""));
     // DirectStorage's decoded results, beside the translations.
     larp_hle::modules::dstorage::use_cache(cfg.cache_subdir("dstorage")?);
     let image = larp_loader::load(&prepared, &images)?;

@@ -136,8 +136,18 @@ fn target_for(budget: u64, headroom: u64) -> u64 {
     budget.saturating_sub((budget / 32).max(MARGIN_LEAST)).saturating_sub(headroom)
 }
 
+// Direct FSR creates its interpolation context and presentation pictures on
+// the display adapter. Keep the render card's normal streaming margin for
+// that path. XeSS and local generators retain their own burst allowance.
+fn render_fg_headroom(generated: u32, xess: u32, direct_fsr: bool) -> u64 {
+    let local = if direct_fsr { 0 } else { generated };
+    fg_headroom(local.max(xess))
+}
+
 fn configured_fg_headroom() -> u64 {
-    fg_headroom(crate::dlssfg::generated_each().max(crate::xefg::reserved_generated_each()))
+    let direct_fsr = crate::fsr_igpu::display_device().is_some()
+        && crate::dlssfg::running() == Some(crate::dlssfg::Generator::Fsr);
+    render_fg_headroom(crate::dlssfg::generated_each(), crate::xefg::reserved_generated_each(), direct_fsr)
 }
 
 impl Figures {
@@ -719,6 +729,8 @@ fn summary(level: u32, pool: u64, pool_budget: u64, refused: u64, f: Figures, in
         rt_title_in_slabs = mb(rt.title_in_slabs),
         rt_positions_held = mb(rt.positions_held),
         rt_positions_used = mb(rt.positions_used),
+        rt_positions_saved_mb = mb(rt.position_savings),
+        rt_position_refusals = rt.position_refusals,
         rt_blocks_held = mb(rt.blocks_held),
         rt_transient = mb(rt.transient),
         rt_live_tables = mb(rt.live_tables),
@@ -1469,6 +1481,30 @@ mod tests {
         let f = Figures { budget, system: budget, used: budget };
         assert!(!f.over_budget());
         assert!(Figures { used: budget + 1, ..f }.over_budget());
+    }
+
+    #[test]
+    fn direct_fsr_preserves_the_render_card_margin_and_budget_pressure() {
+        let budget = 5152 << 20;
+        let headroom = render_fg_headroom(1, 0, true);
+        let target = target_for(budget, headroom);
+        assert_eq!(target, 4991 << 20);
+        assert_eq!(target_for(4096 << 20, headroom), 3936 << 20);
+        assert_eq!(target_for(budget, render_fg_headroom(1, 0, false)), 4607 << 20);
+        assert_eq!(render_fg_headroom(1, 2, true), fg_headroom(2));
+        assert_eq!(render_fg_headroom(3, 0, false), fg_headroom(3));
+
+        let mut look = Look::default();
+        for (used, pressure) in [
+            (4928 << 20, CardPressure::Clear),
+            (target, CardPressure::Clear),
+            (target + 1, CardPressure::Margin),
+            (budget + 1, CardPressure::OverBudget),
+        ] {
+            let card = Figures { budget, system: budget, used };
+            look.record_with_headroom(look.frame + 1, Some(card), headroom);
+            assert_eq!(look.pressure(), pressure);
+        }
     }
 
     #[test]

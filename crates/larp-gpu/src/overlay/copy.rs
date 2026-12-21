@@ -46,7 +46,31 @@ pub(super) struct Pool {
 
 impl Buffer {
     fn new(host: &Host, size: (u32, u32), bytes: usize) -> Option<Self> {
-        let (upload, data) = host.upload_buffer(crate::hostmem::Pool::Upload, bytes as u64)?;
+        // All presentation uses the same adapter for the run, including
+        // panels rasterized by the asynchronous overlay worker.
+        let device = crate::fsr_igpu::display_device().unwrap_or(&host.device);
+        let (upload, data) = if device == &host.device {
+            host.upload_buffer(crate::hostmem::Pool::Upload, bytes as u64)?
+        } else {
+            let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_UPLOAD, ..Default::default() };
+            let desc = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                Width: (bytes as u64).max(1), Height: 1, DepthOrArraySize: 1, MipLevels: 1,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                ..Default::default()
+            };
+            let mut upload: Option<ID3D12Resource> = None;
+            let mut data = std::ptr::null_mut();
+            // SAFETY: the upload buffer stays mapped for its pool's lifetime.
+            unsafe {
+                device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc,
+                    D3D12_RESOURCE_STATE_GENERIC_READ, None, &mut upload).ok()?;
+                let upload = upload?;
+                upload.Map(0, None, Some(&mut data)).ok()?;
+                (upload, data.cast())
+            }
+        };
         let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
         let desc = D3D12_RESOURCE_DESC {
             Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
@@ -59,12 +83,14 @@ impl Buffer {
         // SAFETY: a typed, single-sample texture. New and retired textures
         // have the same rest state, even if their first list was discarded.
         unsafe {
-            host.device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc,
+            device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc,
                 D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, None, &mut texture).ok()?;
         }
         let texture = texture?;
-        crate::hostmem::committed(crate::hostmem::Pool::Textures, &heap, &texture);
-        let view = blend::pass(&host.device)?.view(&host.device, &texture)?;
+        if device == &host.device {
+            crate::hostmem::committed(crate::hostmem::Pool::Textures, &heap, &texture);
+        }
+        let view = blend::pass(device)?.view(device, &texture)?;
         Some(Self { upload, mapped: data as usize, texture, view })
     }
 }
@@ -231,8 +257,9 @@ pub(crate) fn record(
     {
         return None;
     }
-    let pass = blend::pass(&host.device)?;
-    let pipeline = pass.pipeline(&host.device, format)?;
+    let device = crate::fsr_igpu::display_device().unwrap_or(&host.device);
+    let pass = blend::pass(device)?;
+    let pipeline = pass.pipeline(device, format)?;
     let white = if format == DXGI_FORMAT_R10G10B10A2_UNORM && crate::hdr::hdr_active() {
         crate::hdr::paper_white()
     } else { 0.0 };
@@ -261,7 +288,13 @@ pub(crate) fn record(
         }
         let Some(first) = panel.upload.begin() else { continue };
         if batch.panels.is_empty() {
-            pass.begin(list, host.rtv(0, Some(back), None), &pipeline);
+            let Some(target) = crate::planes::presentation_rtv(host, device, back) else {
+                if first {
+                    panel.upload.finish(false);
+                }
+                return None;
+            };
+            pass.begin(list, target, &pipeline);
         }
         if first {
             panel.copy(list);

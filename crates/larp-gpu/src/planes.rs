@@ -102,9 +102,11 @@ unsafe impl Send for Pass {}
 // SAFETY: as above.
 unsafe impl Sync for Pass {}
 
-fn pass(device: &ID3D12Device) -> Option<&'static Pass> {
+fn pass(device: &ID3D12Device, secondary: bool) -> Option<&'static Pass> {
     static PASS: OnceLock<Option<Pass>> = OnceLock::new();
-    PASS.get_or_init(|| match Pass::new(device) {
+    static SECONDARY: OnceLock<Option<Pass>> = OnceLock::new();
+    let cache = if secondary { &SECONDARY } else { &PASS };
+    cache.get_or_init(|| match Pass::new(device) {
         Ok(pass) => Some(pass),
         Err(e) => {
             tracing::warn!(error = %e, "present planes: nothing to draw them with, only the first is shown, if it has the window's size");
@@ -112,6 +114,35 @@ fn pass(device: &ID3D12Device) -> Option<&'static Pass> {
         }
     })
     .as_ref()
+}
+
+/// A CPU-only view for presentation on the secondary adapter. Each recording
+/// thread has its own slot; OMSetRenderTargets copies the descriptor.
+pub(crate) fn presentation_rtv(
+    host: &crate::host::Host,
+    device: &ID3D12Device,
+    back: &ID3D12Resource,
+) -> Option<D3D12_CPU_DESCRIPTOR_HANDLE> {
+    if device == &host.device {
+        return Some(host.rtv(0, Some(back), None));
+    }
+    thread_local! {
+        static RTV: OnceLock<Option<ID3D12DescriptorHeap>> = const { OnceLock::new() };
+    }
+    RTV.with(|cache| {
+        // SAFETY: the display adapter is fixed for the run, and this heap
+        // is used only by the thread recording the render target binding.
+        unsafe {
+            let heap = cache.get_or_init(|| device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                Type: D3D12_DESCRIPTOR_HEAP_TYPE_RTV,
+                NumDescriptors: 1,
+                ..Default::default()
+            }).ok()).as_ref()?;
+            let handle = heap.GetCPUDescriptorHandleForHeapStart();
+            device.CreateRenderTargetView(back, None, handle);
+            Some(handle)
+        }
+    })
 }
 
 impl Pass {
@@ -294,9 +325,21 @@ pub(crate) fn record(
     viewed: DXGI_FORMAT,
     layer: Layer,
 ) -> bool {
-    let Some(pass) = pass(&host.device) else { return false };
-    let Some(pipeline) = pass.pipeline(&host.device, format, layer.kind()) else { return false };
-    draw(pass, &host.device, list, &pipeline, host.rtv(0, Some(back), None), size, plane, viewed, layer, crate::hdr::hdr_active());
+    // The ordinary presenter may still composite into a render-adapter
+    // intermediate when direct iGPU presentation is enabled.
+    let mut owner: Option<ID3D12Device> = None;
+    let device = if crate::fsr_igpu::display_device().is_some() {
+        // SAFETY: the destination is a live resource.
+        if unsafe { back.GetDevice(&mut owner) }.is_err() { return false; }
+        let Some(device) = owner.as_ref() else { return false };
+        device
+    } else {
+        &host.device
+    };
+    let Some(pass) = pass(device, device != &host.device) else { return false };
+    let Some(pipeline) = pass.pipeline(device, format, layer.kind()) else { return false };
+    let Some(target) = presentation_rtv(host, device, back) else { return false };
+    draw(pass, device, list, &pipeline, target, size, plane, viewed, layer, crate::hdr::hdr_active());
     true
 }
 

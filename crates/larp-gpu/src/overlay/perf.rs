@@ -699,7 +699,10 @@ mod sampler {
                 frame_ms: rate.map(|(_, ms)| ms),
                 frames_ms: self.times.iter().copied().collect(),
                 frame_generation: rate.and_then(|(fps, _)| self.generated(fg, fps)),
-                render: crate::dlss::dispatch_sizes().map(|[rw, rh, ow, oh]| ([rw, rh], [ow, oh])),
+                render: crate::dlss::dispatch_sizes().map(|[rw, rh, ow, oh]| {
+                    let (w, h) = crate::dlss::direct_output().unwrap_or((ow, oh));
+                    ([rw, rh], [w, h])
+                }),
                 lows: super::frame_lows(self.minute.iter().copied()),
                 limiter: diagnosis.filter(|d| full || d.is_memory()).and_then(|d| d.limiter()),
                 full: full.then(|| Box::new(self.full())),

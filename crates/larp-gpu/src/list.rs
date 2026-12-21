@@ -711,6 +711,29 @@ fn cut(this: This, wait: ValueWait) {
     }
 }
 
+/// End the producer list at the upscaler. The queue runs the iGPU job and
+/// its return copy before any command in the next part can read the UAV.
+pub(crate) fn split_after_fsr(this: This) {
+    let this = thin::for_external(this);
+    // SAFETY: the sole recorder just returned from with_state on this list.
+    let list = unsafe { recording(this) };
+    let current = list.host.as_ref().expect("FSR producer");
+    let Some(fresh) = fresh_list(current.compute) else {
+        crate::host::fail(format_args!("FSR iGPU: could not resume recording after upscale"));
+    };
+    list.state.settle_before_close(current);
+    let open = crate::query::hand_over(current);
+    current.close();
+    let done = list.host.replace(HostLease::new(fresh)).unwrap();
+    list.earlier.push(Part { waits: std::mem::take(&mut list.gate), host: done });
+    let host = list.host.as_ref().unwrap();
+    list.state.replay(host);
+    if !open.is_empty() {
+        host.note_gpu_work();
+    }
+    crate::query::take_over(host, open);
+}
+
 /// The memory value waits have named, as the 8-byte words they read: a
 /// bottom-of-pipe value write into one of them ends its host list
 /// ([`end_at_write`]). The title waits for values in slots it keeps for
@@ -3577,6 +3600,7 @@ pub use thin::{
     update_dstorage_pressure,
 };
 pub(crate) use thin::{DetileQueued, WorkerSlot, inline_compile, pack_owner, unpack_owner};
+pub(crate) use thin::queued_read_age_ms;
 
 /// Configured Windows priority of the list translators, without starting them.
 pub fn translator_priority() -> i32 {

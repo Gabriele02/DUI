@@ -413,6 +413,9 @@ impl FrameClock {
         // The same 60 Hz requests can arrive under a configured cap above 60
         // (120). Keep that cap instead of falling back to 60 after a commit.
         match (asked_us, self.configured_fps) {
+            // Series S rounds the optional 24 FPS limit back to 30 at
+            // startup. Preserve slower title intervals.
+            (16_667 | 33_333, Some(24)) => interval_of(24),
             (16_667, Some(40)) => Duration::from_micros(25_000),
             (16_667, Some(fps)) if fps > 60 => interval_of(fps),
             (0, _) => SIXTIETH,
@@ -1560,6 +1563,17 @@ mod tests {
             (Duration::from_micros(16_667 - 1500), Duration::from_micros(1500))
         );
 
+    }
+
+    #[test]
+    fn series_s_24_cap_survives_boot_and_display_commits() {
+        let mut clock = FrameClock { configured_fps: Some(24), ..Default::default() };
+        for asked in [33_333, 16_667, 33_333, 41_667] {
+            assert_eq!(clock.apply_title_interval(asked, 100), Duration::from_micros(41_667));
+        }
+        assert_eq!(clock.apply_title_interval(50_000, 101), Duration::from_millis(50));
+        clock.apply(None, Some(30), 102);
+        assert_eq!(clock.apply_title_interval(33_333, 110), Duration::from_micros(33_333));
     }
 
     #[test]

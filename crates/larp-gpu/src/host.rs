@@ -2122,13 +2122,19 @@ pub(crate) fn long_ago(moment: u64, ms: u64, frames: u64) -> bool {
 
 /// Available physical RAM on the host in bytes, from `GlobalMemoryStatusEx`.
 pub(crate) fn available_physical_ram() -> Option<u64> {
+    available_memory().map(|(physical, _)| physical)
+}
+
+/// Physical RAM and additional memory the process can commit, in bytes
+/// from the same Windows sample. These may differ by several GiB.
+pub(crate) fn available_memory() -> Option<(u64, u64)> {
     use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
     // SAFETY: plain data the call fills in.
     let mut m: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
     m.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
     // SAFETY: a sized structure.
     let ok = unsafe { GlobalMemoryStatusEx(&mut m) } != 0;
-    ok.then_some(m.ullAvailPhys)
+    ok.then_some((m.ullAvailPhys, m.ullAvailPageFile))
 }
 
 /// The commit headroom on the host in bytes: the memory the system could
@@ -2138,13 +2144,7 @@ pub(crate) fn available_physical_ram() -> Option<u64> {
 /// into the pagefile: free physical RAM alone says nothing about the
 /// commit charge already standing against it.
 pub(crate) fn available_commit_headroom() -> Option<u64> {
-    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
-    // SAFETY: plain data the call fills in.
-    let mut m: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
-    m.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
-    // SAFETY: a sized structure.
-    let ok = unsafe { GlobalMemoryStatusEx(&mut m) } != 0;
-    ok.then_some(m.ullAvailPageFile)
+    available_memory().map(|(_, commit)| commit)
 }
 
 /// Optional card mirrors only. Adapted from dazacode's VODKA #919
@@ -22033,6 +22033,12 @@ impl Meter {
         let interval_card_barriers = card_barriers_now - self.card_barriers;
         let frames = f64::from(interval_frames);
         let fps = frames / elapsed.as_secs_f64();
+        // Drain the presentation counters over this same interval. The
+        // detailed host log below only samples one interval in five.
+        #[cfg(not(feature = "diagnostics"))]
+        if crate::fsr_igpu::display_device().is_some() {
+            crate::dlssfg::report_direct(elapsed.as_secs_f64());
+        }
         let ms = elapsed.as_secs_f64() * 1000.0 / frames;
         let draws = interval_draws as f64 / frames;
         let card_copies = interval_card_copies as f64 / frames;
@@ -22446,7 +22452,9 @@ impl Host {
             .collect();
         // The scene plane sets the presentation size. Overlay planes, including
         // the Series S 4K UI, are sampled at that size when composed.
-        let size @ [width, height] = [desc.Width as u32, desc.Height];
+        let size = [desc.Width as u32, desc.Height];
+        let direct = crate::fsr_igpu::display_device().is_some();
+        let [width, height] = if direct { crate::dlss::direct_output().unwrap().into() } else { size };
         if !over.is_empty() {
             static ONCE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
             if !ONCE.swap(true, Ordering::Relaxed) {
@@ -22529,6 +22537,18 @@ impl Host {
                     return None;
                 }
             }
+        }
+        if direct {
+            let laid: Vec<_> = over.iter().map(|plane| (plane.0, plane.1)).collect();
+            let start = std::time::Instant::now();
+            let submitted = crate::dlssfg::present_direct(self, &p.swap_chain, shown, &laid, size, [width, height], format, frame);
+            note_hitch_us(HITCH_DLSSFG, start.elapsed().as_micros() as u64);
+            if !submitted {
+                tracing::warn!(frame, "iGPU present could not be submitted");
+                return None;
+            }
+            p.meter.frame(p.hwnd);
+            return Some(false);
         }
         // Select one scene for generation, both warp paths, readbacks and direct
         // presentation. The title keeps its unmodified image and temporal history.
@@ -22775,7 +22795,7 @@ impl Host {
             let plain = factory.clone();
             // Intel's XeSS frame generation swap chain when requested (`LARP_XESS_FG=2..4`);
             // otherwise Streamline's factory proxy, else our plain swap chain.
-            if !crate::xefg::on() {
+            if crate::fsr_igpu::display_queue().is_none() && !crate::xefg::on() {
                 if let Some(proxy) = crate::streamline::upgrade_factory(&factory) {
                     factory = proxy;
                 }
@@ -22839,7 +22859,11 @@ impl Host {
                     }
                 });
             }
-            let swap_chain = if let Some(intel) =
+            let swap_chain = if let Some(queue) = crate::fsr_igpu::display_queue() {
+                let chain = factory.CreateSwapChainForHwnd(queue, hwnd, &desc, None, None)?.cast::<IDXGISwapChain3>()?;
+                tracing::info!(width, height, "FSR iGPU: direct DXGI swap chain on display adapter");
+                chain
+            } else if let Some(intel) =
                 crate::xefg::swap_chain(&factory, &self.device, &self.queues[crate::queues::GRAPHICS], hwnd, &desc)
             {
                 intel

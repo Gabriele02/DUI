@@ -66,6 +66,7 @@ pub mod xess;
 pub mod xefg;
 mod fsrfg;
 mod cache_gc;
+mod fsr_igpu;
 pub mod capture;
 pub mod color_filter;
 pub mod console;

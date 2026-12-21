@@ -156,20 +156,7 @@ RWByteAddressBuffer rt_instances1 : register(u249, space1);
 RWByteAddressBuffer rt_counts : register(u252, space1);
 #define RT_NONE 4294967295u
 #define RT_COUNTS_AT 34000u
-// The pool address of triangle `primitive` of geometry `geometry` in the copy at `copy`, or
-// RT_NONE (no copy, or no such triangle in it).
-uint rt_triangle(uint copy, uint geometry, uint primitive)
-{
-    if (copy == RT_NONE)
-        return RT_NONE;
-    uint geometries = rt_pool.Load(copy);
-    if (geometry >= geometries)
-        return RT_NONE;
-    uint2 first = rt_pool.Load2(copy + 4u + 4u * geometry);
-    if (primitive >= first.y - first.x)
-        return RT_NONE;
-    return copy + 4u * (geometries + 2u) + 36u * (first.x + primitive);
-}
+#include "rt_triangle.hlsli"
 // Diagnostic builds add the active lanes where `lanes` holds to counter `i`, once a wave.
 void rt_count(uint i, bool lanes)
 {
@@ -917,7 +904,7 @@ void comp_main()
                                         uint rq1_index = 0u;
                                         uint rq1_geom = 0u;
                                         uint rq1_prim = 0u;
-                                        uint rq1_tri = RT_NONE;
+                                        uint3 rq1_tri = RT_NONE;
                                         float3x4 rq1_o2w = (float3x4)0;
                                         bool rq1_hit = false;
                                         uint rq1_n = 0u;  // the walk's iteration count (console v36): the candidates the loop ran
@@ -1758,7 +1745,7 @@ void comp_main()
                                                     uint _20371 = 7u & _20091;
                                                     // The position reads: the committed hit's triangle in its bottom level's copy
                                                     // (rq1_tri), when its instance has one.
-                                                    bool _20372 = rq1_tri != RT_NONE;
+                                                    bool _20372 = rq1_tri.x != RT_NONE;
                                                     rt_count(0u, true);
                                                     rt_count(1u, _20372);
                                                     bool _20373 = !_20372;
@@ -1823,9 +1810,9 @@ void comp_main()
                                                         uint _20599 = asuint(_20596.x);
                                                         uint _20609 = min((_211 + _20599), 999999u);
                                                         uint _20614 = min((asuint(_20596.y) + (_20555 & 65535u)), 2147483584u) >> 2u;
-                                                        uint _20616 = (rt_pool.Load(rq1_tri + 12u));
-                                                        uint _20619 = (rt_pool.Load(rq1_tri + 12u + 4u));
-                                                        uint _20622 = (rt_pool.Load(rq1_tri + 12u + 8u));
+                                                        uint _20616 = (rt_pool.Load(rq1_tri.y + 0u));
+                                                        uint _20619 = (rt_pool.Load(rq1_tri.y + 4u));
+                                                        uint _20622 = (rt_pool.Load(rq1_tri.y + 8u));
                                                         float3 _20624 = asfloat(uint3(_20616, _20619, _20622));
                                                         float _20625 = _20624.x;
                                                         float _20627 = _20624.y;
@@ -1836,9 +1823,9 @@ void comp_main()
                                                         uint _20648 = asuint(_20645.x);
                                                         uint _20658 = min((_211 + _20648), 999999u);
                                                         uint _20663 = min((asuint(_20645.y) + (_20564 & 65535u)), 2147483584u) >> 2u;
-                                                        uint _20665 = (rt_pool.Load(rq1_tri + 0u));
-                                                        uint _20668 = (rt_pool.Load(rq1_tri + 0u + 4u));
-                                                        uint _20671 = (rt_pool.Load(rq1_tri + 0u + 8u));
+                                                        uint _20665 = (rt_pool.Load(rq1_tri.x + 0u));
+                                                        uint _20668 = (rt_pool.Load(rq1_tri.x + 4u));
+                                                        uint _20671 = (rt_pool.Load(rq1_tri.x + 8u));
                                                         float3 _20673 = asfloat(uint3(_20665, _20668, _20671));
                                                         float _20674 = _20673.x;
                                                         float _20676 = _20673.y;
@@ -1849,7 +1836,7 @@ void comp_main()
                                                         uint _20698 = asuint(_20695.x);
                                                         uint _20708 = min((_211 + _20698), 999999u);
                                                         uint _20713 = min((asuint(_20695.y) + (_20573 & 65535u)), 2147483584u) >> 2u;
-                                                        float3 _20723 = asfloat(uint3((rt_pool.Load(rq1_tri + 24u)), (rt_pool.Load(rq1_tri + 24u + 4u)), (rt_pool.Load(rq1_tri + 24u + 8u))));
+                                                        float3 _20723 = asfloat(uint3((rt_pool.Load(rq1_tri.z + 0u)), (rt_pool.Load(rq1_tri.z + 4u)), (rt_pool.Load(rq1_tri.z + 8u))));
                                                         float _20724 = _20723.x;
                                                         float _20726 = _20723.y;
                                                         float _20728 = _20723.z;
@@ -2760,7 +2747,7 @@ void comp_main()
                                             uint rq34_index = 0u;
                                             uint rq34_geom = 0u;
                                             uint rq34_prim = 0u;
-                                            uint rq34_tri = RT_NONE;
+                                            uint3 rq34_tri = RT_NONE;
                                             float3x4 rq34_o2w = (float3x4)0;
                                             bool rq3_hit = false;
                                             uint rq3_n = 0u;  // the walk's iteration count (console v33): the candidates the loop ran
@@ -4510,7 +4497,7 @@ void comp_main()
                                                             uint _30237 = 7u & _29950;
                                                             // The position reads: the committed hit's triangle in its bottom level's copy
                                                             // (rq34_tri), when its instance has one.
-                                                            bool _30238 = rq34_tri != RT_NONE;
+                                                            bool _30238 = rq34_tri.x != RT_NONE;
                                                             rt_count(6u, true);
                                                             rt_count(7u, _30238);
                                                             bool _30239 = !_30238;
@@ -4574,9 +4561,9 @@ void comp_main()
                                                                 uint _30458 = asuint(_30455.x);
                                                                 uint _30468 = min((_211 + _30458), 999999u);
                                                                 uint _30473 = min((asuint(_30455.y) + (_30412 & 65535u)), 2147483584u) >> 2u;
-                                                                uint _30475 = (rt_pool.Load(rq34_tri + 12u));
-                                                                uint _30478 = (rt_pool.Load(rq34_tri + 12u + 4u));
-                                                                uint _30481 = (rt_pool.Load(rq34_tri + 12u + 8u));
+                                                                uint _30475 = (rt_pool.Load(rq34_tri.y + 0u));
+                                                                uint _30478 = (rt_pool.Load(rq34_tri.y + 4u));
+                                                                uint _30481 = (rt_pool.Load(rq34_tri.y + 8u));
                                                                 float3 _30483 = asfloat(uint3(_30475, _30478, _30481));
                                                                 float _30484 = _30483.x;
                                                                 float _30486 = _30483.y;
@@ -4588,9 +4575,9 @@ void comp_main()
                                                                 uint _30515 = asuint(_30512.x);
                                                                 uint _30525 = min((_211 + _30515), 999999u);
                                                                 uint _30530 = min((asuint(_30512.y) + (_30430 & 65535u)), 2147483584u) >> 2u;
-                                                                uint _30532 = (rt_pool.Load(rq34_tri + 0u));
-                                                                uint _30535 = (rt_pool.Load(rq34_tri + 0u + 4u));
-                                                                uint _30538 = (rt_pool.Load(rq34_tri + 0u + 8u));
+                                                                uint _30532 = (rt_pool.Load(rq34_tri.x + 0u));
+                                                                uint _30535 = (rt_pool.Load(rq34_tri.x + 4u));
+                                                                uint _30538 = (rt_pool.Load(rq34_tri.x + 8u));
                                                                 float3 _30540 = asfloat(uint3(_30532, _30535, _30538));
                                                                 float _30541 = _30540.x;
                                                                 float _30543 = _30540.y;
@@ -4601,7 +4588,7 @@ void comp_main()
                                                                 uint _30564 = asuint(_30561.x);
                                                                 uint _30574 = min((_211 + _30564), 999999u);
                                                                 uint _30579 = min((asuint(_30561.y) + (_30439 & 65535u)), 2147483584u) >> 2u;
-                                                                float3 _30589 = asfloat(uint3((rt_pool.Load(rq34_tri + 24u)), (rt_pool.Load(rq34_tri + 24u + 4u)), (rt_pool.Load(rq34_tri + 24u + 8u))));
+                                                                float3 _30589 = asfloat(uint3((rt_pool.Load(rq34_tri.z + 0u)), (rt_pool.Load(rq34_tri.z + 4u)), (rt_pool.Load(rq34_tri.z + 8u))));
                                                                 float _30590 = _30589.x;
                                                                 float _30592 = _30589.y;
                                                                 float _30594 = _30589.z;
@@ -5503,7 +5490,7 @@ void comp_main()
                                         uint rq2_index = 0u;
                                         uint rq2_geom = 0u;
                                         uint rq2_prim = 0u;
-                                        uint rq2_tri = RT_NONE;
+                                        uint3 rq2_tri = RT_NONE;
                                         float3x4 rq2_o2w = (float3x4)0;
                                         bool rq2_hit = false;
                                         uint rq2_n = 0u;  // the walk's iteration count (console v35): the candidates the loop ran
@@ -6263,7 +6250,7 @@ void comp_main()
                                                     uint _5481 = 7u & _5202;
                                                     // The position reads: the committed hit's triangle in its bottom level's copy
                                                     // (rq2_tri), when its instance has one.
-                                                    bool _5482 = rq2_tri != RT_NONE;
+                                                    bool _5482 = rq2_tri.x != RT_NONE;
                                                     rt_count(3u, true);
                                                     rt_count(4u, _5482);
                                                     bool _5483 = !_5482;
@@ -6328,9 +6315,9 @@ void comp_main()
                                                         uint _5714 = asuint(_5711.x);
                                                         uint _5724 = min((_211 + _5714), 999999u);
                                                         uint _5729 = min((asuint(_5711.y) + (_5670 & 65535u)), 2147483584u) >> 2u;
-                                                        uint _5731 = (rt_pool.Load(rq2_tri + 12u));
-                                                        uint _5734 = (rt_pool.Load(rq2_tri + 12u + 4u));
-                                                        uint _5737 = (rt_pool.Load(rq2_tri + 12u + 8u));
+                                                        uint _5731 = (rt_pool.Load(rq2_tri.y + 0u));
+                                                        uint _5734 = (rt_pool.Load(rq2_tri.y + 4u));
+                                                        uint _5737 = (rt_pool.Load(rq2_tri.y + 8u));
                                                         float3 _5739 = asfloat(uint3(_5731, _5734, _5737));
                                                         float _5740 = _5739.x;
                                                         float _5742 = _5739.y;
@@ -6341,9 +6328,9 @@ void comp_main()
                                                         uint _5763 = asuint(_5760.x);
                                                         uint _5773 = min((_211 + _5763), 999999u);
                                                         uint _5778 = min((asuint(_5760.y) + (_5679 & 65535u)), 2147483584u) >> 2u;
-                                                        uint _5780 = (rt_pool.Load(rq2_tri + 0u));
-                                                        uint _5783 = (rt_pool.Load(rq2_tri + 0u + 4u));
-                                                        uint _5786 = (rt_pool.Load(rq2_tri + 0u + 8u));
+                                                        uint _5780 = (rt_pool.Load(rq2_tri.x + 0u));
+                                                        uint _5783 = (rt_pool.Load(rq2_tri.x + 4u));
+                                                        uint _5786 = (rt_pool.Load(rq2_tri.x + 8u));
                                                         float3 _5788 = asfloat(uint3(_5780, _5783, _5786));
                                                         float _5789 = _5788.x;
                                                         float _5791 = _5788.y;
@@ -6354,7 +6341,7 @@ void comp_main()
                                                         uint _5813 = asuint(_5810.x);
                                                         uint _5823 = min((_211 + _5813), 999999u);
                                                         uint _5828 = min((asuint(_5810.y) + (_5688 & 65535u)), 2147483584u) >> 2u;
-                                                        float3 _5838 = asfloat(uint3((rt_pool.Load(rq2_tri + 24u)), (rt_pool.Load(rq2_tri + 24u + 4u)), (rt_pool.Load(rq2_tri + 24u + 8u))));
+                                                        float3 _5838 = asfloat(uint3((rt_pool.Load(rq2_tri.z + 0u)), (rt_pool.Load(rq2_tri.z + 4u)), (rt_pool.Load(rq2_tri.z + 8u))));
                                                         float _5839 = _5838.x;
                                                         float _5841 = _5838.y;
                                                         float _5843 = _5838.z;
@@ -7265,7 +7252,7 @@ void comp_main()
                                             uint rq56_index = 0u;
                                             uint rq56_geom = 0u;
                                             uint rq56_prim = 0u;
-                                            uint rq56_tri = RT_NONE;
+                                            uint3 rq56_tri = RT_NONE;
                                             float3x4 rq56_o2w = (float3x4)0;
                                             bool rq5_hit = false;
                                             uint rq5_n = 0u;  // the walk's iteration count (console v33): the candidates the loop ran
@@ -8901,7 +8888,7 @@ void comp_main()
                                                             uint _14971 = 7u & _14687;
                                                             // The position reads: the committed hit's triangle in its bottom level's copy
                                                             // (rq56_tri), when its instance has one.
-                                                            bool _14972 = rq56_tri != RT_NONE;
+                                                            bool _14972 = rq56_tri.x != RT_NONE;
                                                             rt_count(9u, true);
                                                             rt_count(10u, _14972);
                                                             bool _14973 = !_14972;
@@ -8965,9 +8952,9 @@ void comp_main()
                                                                 uint _15192 = asuint(_15189.x);
                                                                 uint _15202 = min((_211 + _15192), 999999u);
                                                                 uint _15207 = min((asuint(_15189.y) + (_15146 & 65535u)), 2147483584u) >> 2u;
-                                                                uint _15209 = (rt_pool.Load(rq56_tri + 12u));
-                                                                uint _15212 = (rt_pool.Load(rq56_tri + 12u + 4u));
-                                                                uint _15215 = (rt_pool.Load(rq56_tri + 12u + 8u));
+                                                                uint _15209 = (rt_pool.Load(rq56_tri.y + 0u));
+                                                                uint _15212 = (rt_pool.Load(rq56_tri.y + 4u));
+                                                                uint _15215 = (rt_pool.Load(rq56_tri.y + 8u));
                                                                 float3 _15217 = asfloat(uint3(_15209, _15212, _15215));
                                                                 float _15218 = _15217.x;
                                                                 float _15220 = _15217.y;
@@ -8979,9 +8966,9 @@ void comp_main()
                                                                 uint _15249 = asuint(_15246.x);
                                                                 uint _15259 = min((_211 + _15249), 999999u);
                                                                 uint _15264 = min((asuint(_15246.y) + (_15164 & 65535u)), 2147483584u) >> 2u;
-                                                                uint _15266 = (rt_pool.Load(rq56_tri + 0u));
-                                                                uint _15269 = (rt_pool.Load(rq56_tri + 0u + 4u));
-                                                                uint _15272 = (rt_pool.Load(rq56_tri + 0u + 8u));
+                                                                uint _15266 = (rt_pool.Load(rq56_tri.x + 0u));
+                                                                uint _15269 = (rt_pool.Load(rq56_tri.x + 4u));
+                                                                uint _15272 = (rt_pool.Load(rq56_tri.x + 8u));
                                                                 float3 _15274 = asfloat(uint3(_15266, _15269, _15272));
                                                                 float _15275 = _15274.x;
                                                                 float _15277 = _15274.y;
@@ -8992,7 +8979,7 @@ void comp_main()
                                                                 uint _15298 = asuint(_15295.x);
                                                                 uint _15308 = min((_211 + _15298), 999999u);
                                                                 uint _15313 = min((asuint(_15295.y) + (_15173 & 65535u)), 2147483584u) >> 2u;
-                                                                float3 _15323 = asfloat(uint3((rt_pool.Load(rq56_tri + 24u)), (rt_pool.Load(rq56_tri + 24u + 4u)), (rt_pool.Load(rq56_tri + 24u + 8u))));
+                                                                float3 _15323 = asfloat(uint3((rt_pool.Load(rq56_tri.z + 0u)), (rt_pool.Load(rq56_tri.z + 4u)), (rt_pool.Load(rq56_tri.z + 8u))));
                                                                 float _15324 = _15323.x;
                                                                 float _15326 = _15323.y;
                                                                 float _15328 = _15323.z;

@@ -883,6 +883,7 @@ fn scheduler() -> Option<&'static Scheduler> {
             topology_v2 = policy.topology_v2,
             barrier_prio = policy.barrier_prio,
             land_protect = policy.land_protect,
+            starvation_guard = guard,
             "dstorage: workers"
         );
         #[cfg(feature = "diagnostics")]
@@ -958,7 +959,9 @@ enum ReadBoost {
 // The automatic shared-core pool alone needs a priority escape. Respect
 // configured worker counts and dedicated background placement.
 fn starvation_guard(value: Option<&str>, threads: usize, ecores: usize, explicit: bool, topology_v2: bool) -> bool {
-    !explicit && (threads <= 12 || (topology_v2 && threads <= 16)) && ecores == 0
+    // The city profile can opt into the wider guard without changing worker topology.
+    let wide = topology_v2 || value.map(str::trim) == Some("1");
+    !explicit && (threads <= 12 || (wide && threads <= 16)) && ecores == 0
         && storage_default_on(value)
 }
 
@@ -3162,6 +3165,10 @@ mod queue_tests {
             for threads in 13..=16 {
                 assert_eq!(starvation_guard(None, threads, 0, false, topology_v2), topology_v2);
             }
+            assert!(starvation_guard(Some("1"), 16, 0, false, topology_v2));
+            assert!(!starvation_guard(Some("1"), 17, 0, false, topology_v2));
+            assert!(!starvation_guard(Some("1"), 16, 4, false, topology_v2));
+            assert!(!starvation_guard(Some("1"), 16, 0, true, topology_v2));
             assert!(!starvation_guard(None, 17, 0, false, topology_v2));
             let limit = if topology_v2 { 16 } else { 12 };
             for off in ["0", " off ", "FALSE", "no"] {

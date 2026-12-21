@@ -94,6 +94,8 @@ use windows::core::Interface;
 use crate::host::{Host, HostList, transition};
 use crate::object::This;
 
+mod direct;
+pub(crate) use direct::present_direct;
 mod live;
 pub use live::{Backend, Blocked, Cap, DlssStack, Live, live};
 pub(crate) use live::OBSERVED;
@@ -772,7 +774,7 @@ fn wants_inputs() -> bool {
 }
 
 fn shared_inputs() -> bool {
-    crate::xefg::presents() || crate::framewarp::wants_inputs() || crate::dlss::nr::epoch() != 0
+    crate::fsr_igpu::display_device().is_some() || crate::xefg::presents() || crate::framewarp::wants_inputs() || crate::dlss::nr::epoch() != 0
 }
 
 fn capture_epoch() -> Option<u64> {
@@ -1355,15 +1357,17 @@ impl Cadence {
         Some(step)
     }
 
-    fn permit(&self, now: Instant, caught_up: bool) -> bool {
-        let Some(interval) = self.interval else { return false };
-        if caught_up { return false; }
-        let Some(kept) = self.kept else { return true };
-        let elapsed = now.saturating_duration_since(kept);
-        let tolerance = interval / 4;
+    // Only reject work that cannot become eligible while recording it.
+    fn missed(&self, now: Instant, caught_up: bool) -> bool {
+        let Some(interval) = self.interval else { return true };
         // A real-only recovery breaks the pair. Its next arrival may be a
         // full interval later, so only enforce the lower bound in that case.
-        elapsed >= tolerance && (!self.paired || elapsed <= interval - tolerance)
+        caught_up || (self.paired && self.kept.is_some_and(|kept|
+            now.saturating_duration_since(kept) > interval - interval / 4))
+    }
+
+    fn permit(&self, now: Instant, caught_up: bool) -> bool {
+        !self.missed(now, caught_up) && self.earliest_real().is_none_or(|at| now >= at)
     }
 
     fn earliest_real(&self) -> Option<Instant> {
@@ -1422,6 +1426,8 @@ struct Presenting {
     sent: u64,
     lists: Vec<OwnList>,
     pictures: Option<Arc<Pictures>>,
+    late: Option<direct::Late>,
+    direct_frame: Option<u64>,
     feature: Option<Arc<Feature>>,
     /// What a feature that could not be made was asked for: not asked again.
     refused: Option<Made>,
@@ -1454,7 +1460,7 @@ static WAITING: Condvar = Condvar::new();
 impl Presenting {
     fn new(owner: Generator, host: &Host, swap_chain: &IDXGISwapChain3, window: ([u32; 2], DXGI_FORMAT)) -> Option<Presenting> {
         // SAFETY: plain object creation.
-        let fence = unsafe { host.device.CreateFence::<ID3D12Fence>(0, D3D12_FENCE_FLAG_NONE) }.ok()?;
+        let fence = unsafe { direct::device(host).CreateFence::<ID3D12Fence>(0, D3D12_FENCE_FLAG_NONE) }.ok()?;
         Some(Presenting {
             owner,
             swap_chain: swap_chain.clone(),
@@ -1463,6 +1469,8 @@ impl Presenting {
             sent: 0,
             lists: Vec::new(),
             pictures: None,
+            late: None,
+            direct_frame: None,
             feature: None,
             refused: None,
             warp_field: None,
@@ -1505,6 +1513,7 @@ impl Presenting {
 
     fn release_images(&mut self) {
         self.pictures = None;
+        self.late = None;
         self.warp_field = None;
         self.stretched = None;
     }
@@ -1543,9 +1552,9 @@ impl Presenting {
                 // SAFETY: plain object creation.
                 let made = unsafe {
                     (|| -> windows::core::Result<OwnList> {
-                        let allocator: ID3D12CommandAllocator = host.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)?;
+                        let allocator: ID3D12CommandAllocator = direct::device(host).CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)?;
                         let list: ID3D12GraphicsCommandList =
-                            host.device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None)?;
+                            direct::device(host).CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None)?;
                         list.Close()?;
                         Ok(OwnList { allocator, list, sent: 0 })
                     })()
@@ -1585,7 +1594,7 @@ impl Presenting {
         let Some(next) = next_signal(self.sent) else {
             crate::host::fail(format_args!("{:?} signal exhausted at {}", self.owner, self.sent));
         };
-        if let Err(error) = host.run_own(&own.list, &self.fence, next) {
+        if let Err(error) = direct::submit(host, &own.list, &self.fence, next) {
             crate::host::fail_hr(error.code(), format_args!("frame generation: a submitted list could not be tracked ({error})"));
         }
         self.sent = next;
@@ -1617,6 +1626,11 @@ impl Presenting {
         let whole = [pictures.made_for.0, pictures.made_for.1] == size;
         // The layer's panel over the picture, if one shows: its buffer.
         let mut panel = None;
+        let real = self.direct_frame.filter(|_| shown == Shown::Kept);
+        let diagnostic = real.filter(|&frame| crate::capture::wanted(frame));
+        let scene_only = diagnostic.is_some() && crate::capture::scene_only();
+        let photo = real.and_then(|_| crate::capture::photo::claim_pending());
+        let (mut scene_capture, mut composed_capture) = (None, None);
         let ran = self.run_if(host, |list| {
             let mut state = D3D12_RESOURCE_STATE_PRESENT;
             let to = |state: &mut D3D12_RESOURCE_STATES, next: D3D12_RESOURCE_STATES| {
@@ -1643,6 +1657,13 @@ impl Presenting {
                         crate::planes::record(host, list, &back, size, format, plane, *viewed, crate::planes::Layer::Overlay);
                     }
                 }
+                if scene_only {
+                    scene_capture = crate::capture::read_back(direct::device(host), list, source);
+                }
+                if photo.is_some() || (diagnostic.is_some() && !scene_only) {
+                    to(&mut state, D3D12_RESOURCE_STATE_COPY_SOURCE);
+                    composed_capture = crate::capture::read_back(direct::device(host), list, &back);
+                }
                 if crate::overlay::shown() {
                     to(&mut state, D3D12_RESOURCE_STATE_RENDER_TARGET);
                     panel = crate::overlay::record(host, list, &back, format, size[0], size[1]);
@@ -1655,6 +1676,16 @@ impl Presenting {
         }
         if let Some(panel) = panel {
             self.retire(Box::new(panel.submitted()));
+        }
+        if scene_capture.is_some() || composed_capture.is_some() {
+            direct::wait_until(self, self.sent);
+            let captured = if scene_only { &scene_capture } else { &composed_capture };
+            if let (Some(frame), Some((buffer, footprint))) = (diagnostic, captured) {
+                crate::capture::save_read_back(frame, buffer, footprint);
+            }
+            if let (Some(photo), Some((buffer, footprint))) = (photo, composed_capture) {
+                let _ = photo.send(crate::capture::photo::PhotoFrame { buffer, footprint, hdr_paper_white: None });
+            }
         }
         let _zone = larp_tracy::zone!("frame generation: swap chain Present");
         let (sync_interval, flags) = crate::host::present_params();
@@ -1767,7 +1798,12 @@ impl Presenting {
             Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
             ..Default::default()
         };
-        let kept = texture(&desc, PICTURE_REST)?;
+        let texture = direct::picture;
+        let mut kept_desc = desc;
+        if crate::fsr_igpu::display_device().is_some() {
+            kept_desc.Flags |= windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+        }
+        let kept = texture(&kept_desc, PICTURE_REST)?;
         let generated = (0..count).map(|_| texture(&desc, PICTURE_REST)).collect::<Option<Vec<_>>>()?;
         // As the title's, less what only its own use needs: a copy is
         // written by copies and read by the draw.
@@ -1928,6 +1964,15 @@ fn start_worker(
     slot.get_or_init(spawn).as_ref().map(|_| ()).map_err(String::as_str)
 }
 
+fn ensure_pacer() -> Result<(), &'static str> {
+    static PACER: OnceLock<Result<(), String>> = OnceLock::new();
+    start_worker(&PACER, || {
+        let host = crate::host::host().ok_or("no gameplay host")?;
+        std::thread::Builder::new().name("larp-frame-pacer".into())
+            .spawn(move || pacer(host)).map(|_| ()).map_err(|e| e.to_string())
+    })
+}
+
 /// Takes up `wanted`, the generator and count asked for, at this present
 /// of the title's where they are not the ones in use (the module's comment
 /// says what each change does); the count in use after.
@@ -1965,12 +2010,7 @@ fn switch(
                 give_up(generator, format_args!("no fence"));
                 return 0;
             };
-            static PACER: OnceLock<Result<(), String>> = OnceLock::new();
-            if let Err(reason) = start_worker(&PACER, || {
-                let host = crate::host::host().ok_or("no gameplay host")?;
-                std::thread::Builder::new().name("larp-frame-pacer".into())
-                    .spawn(move || pacer(host)).map(|_| ()).map_err(|e| e.to_string())
-            }) {
+            if let Err(reason) = ensure_pacer() {
                 give_up(generator, format_args!("pacer startup failed: {reason}"));
                 return 0;
             }
@@ -2142,6 +2182,7 @@ pub(crate) fn present(
     let mut failure: Option<String> = None;
     let swap_chain = p.swap_chain.as_raw();
     let frame_ms = step.as_secs_f32() * 1000.0;
+    let mut offload = None;
     let ran = p.run(host, |list| {
         if feature.is_none() {
             made = Some(make_feature(wanted).map(Arc::new));
@@ -2200,7 +2241,30 @@ pub(crate) fn present(
                     right,
                     forward,
                 };
-                failure = feature.context.generate(list, &frame).err();
+                if crate::fsr_igpu::device().is_some() {
+                    use crate::fsr_igpu::Layout::Legacy;
+                    let textures = [
+                        (frame.depth, Legacy(INPUT_REST)),
+                        (frame.vectors, Legacy(INPUT_REST)),
+                        (frame.picture, Legacy(D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE)),
+                        (frame.output, Legacy(PICTURE_REST)),
+                    ];
+                    let result = crate::fsr_igpu::record(list, &textures, |peer, local| {
+                        // Manual NO_SWAP_CHAIN dispatch. DXGI and overlay
+                        // composition remain entirely on the render adapter.
+                        feature.context.generate(peer, &crate::fsrfg::Frame {
+                            swap_chain: std::ptr::null_mut(),
+                            depth: local[0], vectors: local[1], picture: local[2], output: local[3],
+                            ..frame
+                        })
+                    });
+                    match result {
+                        Ok(job) => offload = Some(job),
+                        Err(why) => failure = Some(why),
+                    }
+                } else {
+                    failure = feature.context.generate(list, &frame).err();
+                }
                 let to_show: Vec<_> = pictures
                     .generated
                     .iter()
@@ -2212,6 +2276,11 @@ pub(crate) fn present(
         }
     });
     // What the list names, until it has run.
+    if let Some(registration) = offload {
+        // run() has submitted synchronously. Unregister the native list
+        // before it can be reused, but retain the job through its fence.
+        p.retire(Box::new(registration.job.clone()));
+    }
     p.retire(Box::new((pictures.clone(), inputs.copies.clone(), feature.clone())));
     // NR can release its output on the very next present. Its own fence
     // covers evaluation, while this list has a later, independent fence.
@@ -2251,6 +2320,14 @@ pub(crate) fn present(
         // The title's picture is in ours: shown from there, once.
         return p.real_only(host, "generation failed");
     }
+    finish_pair(presenting, host, view, reset, each, generator, caught_up)
+}
+
+fn finish_pair(
+    mut presenting: MutexGuard<'_, Option<Presenting>>, host: &Host, view: View,
+    reset: bool, each: u32, generator: Generator, caught_up: bool,
+) -> bool {
+    let p = presenting.as_mut().expect("active presenter");
     RESERVED_EACH.store(each, Relaxed);
     p.failures = 0;
     p.anew = false;
@@ -3060,6 +3137,17 @@ fn pacer(host: &'static Host) {
     }
 }
 
+#[cfg(not(feature = "diagnostics"))]
+pub(crate) fn report_direct(seconds: f64) {
+    let rate = |n: &AtomicU64| n.swap(0, Relaxed) as f64 / seconds;
+    tracing::info!(
+        camera_samples = direct::CAMERAS.swap(0, Relaxed),
+        same_camera = direct::UNCHANGED.swap(0, Relaxed),
+        max_queued_read_ms = direct::READ_AGE.swap(0, Relaxed),
+        "FSR iGPU: {:.1} real fps, {:.1} generated presents/s, {:.1} total presents/s",
+        rate(&TITLE_FRAMES), rate(&GENERATED_PRESENTED), rate(&PRESENTED));
+}
+
 /// The report's line (diagnostics builds): what was counted since the last;
 /// inactive owners remain visible until their outstanding work drains.
 #[cfg(feature = "diagnostics")]
@@ -3082,8 +3170,13 @@ pub(crate) fn report(frames: f64) {
     let per_second = |v: f64| if seconds > 0.0 { v / seconds } else { 0.0 };
     let [dlss, fsr] = [Generator::Dlss, Generator::Fsr].map(|g| g.index());
     let (presented, title) = (take(&PRESENTED), take(&TITLE_FRAMES));
+    let generated_successes = take(&GENERATED_PRESENTED);
+    if crate::fsr_igpu::display_device().is_some() && seconds > 0.0 {
+        tracing::info!("FSR iGPU: {:.1} real fps, {:.1} generated presents/s, {:.1} total presents/s",
+            per_second(title), per_second(generated_successes), per_second(presented));
+    }
     tracing::debug!(?fsr_holds, ?dlss_holds, attempts = take(&ATTEMPTS), successes = presented,
-        generated_successes = take(&GENERATED_PRESENTED), statuses = take(&STATUS),
+        generated_successes, statuses = take(&STATUS),
         errors = take(&ERRORS), resize_canceled = take(&CANCELED), undelivered = take(&UNDELIVERED),
         "FSR presentation outcomes");
     tracing::debug!(
@@ -3310,6 +3403,22 @@ mod tests {
         assert_eq!(parse_fg_spin_us(Some("0")), 0);
         assert_eq!(parse_fg_spin_us(Some(" 1200 ")), 1200);
         assert_eq!(parse_fg_spin_us(Some("9999")), 3000);
+    }
+
+    #[test]
+    fn direct_skip_only_after_the_last_eligible_instant() {
+        use super::{Cadence, Duration, Instant};
+        let t = Instant::now();
+        let us = Duration::from_micros;
+        let mut c = Cadence { kept: Some(t), interval: Some(us(41_667)), paired: true, ..Default::default() };
+        assert!(!c.permit(t, false));
+        assert!(!c.missed(t, false));
+        assert!(c.missed(t + us(20_833), true));
+        let last = t + Duration::from_nanos(31_250_250);
+        assert!(c.permit(last, false));
+        assert!(c.missed(last + Duration::from_nanos(1), false));
+        c.paired = false;
+        assert!(c.permit(t + us(41_667), false));
     }
 
     #[test]

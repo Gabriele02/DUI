@@ -277,13 +277,14 @@ pub fn api() -> Option<&'static Api> {
 /// violation reading 0 in `amd_fidelityfx_framegeneration_dx12.dll`, with
 /// `this` null, while the title's work had removed the device).
 pub fn device_removed() -> bool {
-    crate::descriptor::host::device_removed().is_some()
+    crate::descriptor::host::device_removed().is_some() || crate::fsr_igpu::removed()
 }
 
 /// A [`BackendDx12`] for the host device; `None` before the device is made.
 pub fn backend() -> Option<BackendDx12> {
     let host = crate::host::host()?;
-    Some(BackendDx12 { header: Header::new(CREATE_BACKEND_DX12), device: host.device.as_raw() })
+    let device = crate::fsr_igpu::device().unwrap_or(&host.device);
+    Some(BackendDx12 { header: Header::new(CREATE_BACKEND_DX12), device: device.as_raw() })
 }
 
 fn wide(s: &str) -> Vec<u16> {
@@ -309,7 +310,7 @@ pub fn versions(create_desc_type: u64) -> Vec<(u64, String)> {
     let mut q = GetVersions {
         header: Header::new(QUERY_GET_VERSIONS),
         create_desc_type,
-        device: host.device.as_raw(),
+        device: crate::fsr_igpu::device().unwrap_or(&host.device).as_raw(),
         count: &mut count,
         ids: std::ptr::null_mut(),
         names: std::ptr::null_mut(),
@@ -363,7 +364,8 @@ pub fn prepare() -> Result<String, String> {
 
 fn load() -> Result<String, String> {
     use windows_sys::Win32::System::LibraryLoader::{LOAD_WITH_ALTERED_SEARCH_PATH, LoadLibraryExW};
-    crate::host::host().ok_or("no host D3D12 device")?;
+    let host = crate::host::host().ok_or("no host D3D12 device")?;
+    crate::fsr_igpu::prepare(&host.device)?;
     let folder = std::env::var("LARP_FSR_PATH")
         .ok()
         .filter(|p| !p.trim().is_empty())

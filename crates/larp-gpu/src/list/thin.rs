@@ -1245,6 +1245,13 @@ fn stream_ms(at: std::time::Instant) -> u64 {
     at.saturating_duration_since(*START.get_or_init(|| at)).as_millis() as u64
 }
 
+/// Age of the oldest queued DirectStorage read at this sample. The
+/// scheduler publishes the timestamp without taking any GPU locks.
+pub(crate) fn queued_read_age_ms(now: std::time::Instant) -> u64 {
+    let reads = stream().reads.load(Acquire);
+    if reads == 0 { 0 } else { stream_ms(now).saturating_sub(reads >> 6) }
+}
+
 impl StreamPressure {
     fn publish(&self, waiting: usize, oldest: u64, urgent: bool) {
         let reads = if waiting == 0 { 0 } else {
@@ -5922,6 +5929,16 @@ mod scheduler_tests {
         assert_eq!(sample(712), Active);
         assert_eq!(sample(715), Critical);
         assert_eq!(bus.sample(716, false, false), Calm);
+    }
+
+    #[test]
+    fn queued_read_sample_excludes_flags_and_clears_on_drain() {
+        let t = std::time::Instant::now();
+        let bus = stream();
+        bus.publish(18, stream_ms(t), true);
+        assert_eq!(queued_read_age_ms(t + std::time::Duration::from_millis(27)), 27);
+        bus.publish(0, 0, false);
+        assert_eq!(queued_read_age_ms(t + std::time::Duration::from_secs(2)), 0);
     }
 
     #[test]

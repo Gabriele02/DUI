@@ -213,7 +213,9 @@ pub struct AdvisorSample {
     pub shared: Option<Usage>,
     /// `crate::cardmem::pressure_level`.
     pub pressure_level: u32,
-    /// What the system could still commit (RAM + pagefile), bytes.
+    /// Available physical RAM in the same sample as commit_left.
+    pub ram_available: Option<u64>,
+    /// What the process could still commit, bytes.
     pub commit_left: Option<u64>,
     /// Pipelines being made and queued.
     pub compiling: u64,
@@ -588,7 +590,7 @@ impl Diagnosis {
             Self::Measuring => return None,
             Self::VramFull { usage, fix } => ("VRAM is full".into(), usage.map(Usage::figure), fix.advice()),
             Self::LowMemory { left, shared } => {
-                let what = if shared { "Shared GPU memory is low" } else { "System memory is low" };
+                let what = if shared { "Shared GPU memory is low" } else { "Near Windows commit limit" };
                 (what.into(), Some(format!("{:.1} GB left", gb(left))), "Close background apps")
             }
             Self::CompilingShaders { left } => (
@@ -656,7 +658,7 @@ pub enum Cause {
     /// The card's memory; `usage` `None` when DXGI did not say.
     Vram { usage: Option<Usage>, fix: VramFix },
     /// RAM and pagefile: what could still be committed.
-    LowCommit { left: u64 },
+    LowCommit { left: u64, ram: Option<u64> },
     /// The shared GPU memory.
     SharedFull { usage: Usage },
     /// Pipelines queued.
@@ -669,7 +671,7 @@ pub fn conditions(s: &AdvisorSample) -> [Option<Cause>; KINDS.len()] {
     let vram = vram_full(s).then_some(Cause::Vram { usage: s.vram, fix: vram_fix(s) });
     // Each cause sustains and recovers independently. A single shared-memory
     // spike must not replace a recovering commit warning or inherit its timer.
-    let memory = low_commit(s).map(|left| Cause::LowCommit { left });
+    let memory = low_commit(s).map(|left| Cause::LowCommit { left, ram: s.ram_available });
     let shared = shared_full(s).map(|usage| Cause::SharedFull { usage });
     let heavy = s.compiling >= FLOOD_COMPILE || (s.compiling >= HEAVY_COMPILE && impaired(s));
     let shaders = (!s.startup && heavy).then_some(Cause::Shaders { left: s.compiling });
@@ -834,10 +836,13 @@ impl Cause {
                 let detail = format!("FPS drops, stutters and blurry textures are likely. {}.", fix.advice());
                 (headline, detail)
             }
-            Self::LowCommit { left } => (
-                format!("System memory is low, {:.1} GB left", gb(left)),
-                "The game may stutter or crash. Close background apps or free up disk space.".into(),
-            ),
+            Self::LowCommit { left, ram } => {
+                let physical = ram.map(|bytes| format!("{:.1} GB of RAM available. ", gb(bytes))).unwrap_or_default();
+                (
+                    format!("Windows commit limit, {:.1} GB left", gb(left)),
+                    format!("{physical}Close background apps to reduce the risk of a crash."),
+                )
+            }
             Self::SharedFull { usage } => (
                 format!("Shared GPU memory nearly full, {}", usage.figure()),
                 "The game may stutter or crash. Close background apps.".into(),
@@ -1054,13 +1059,15 @@ fn gather(fps: Option<f32>) -> AdvisorSample {
         groups.and_then(|g| Usage::from_group([g[group][0], g[group][1]]))
     };
     let [_, _, _, waiting] = crate::pipeline::host_counts();
+    let memory = crate::host::available_memory();
     AdvisorSample {
         fps,
         gpu_busy: super::perf::gpu_busy(),
         vram: usage(0),
         shared: usage(1),
         pressure_level: crate::cardmem::pressure_level(),
-        commit_left: crate::host::available_commit_headroom(),
+        ram_available: memory.map(|(ram, _)| ram),
+        commit_left: memory.map(|(_, commit)| commit),
         compiling: waiting,
         startup: crate::pipeline::startup_active(),
         cap: Some(FRAME_CAP.load(Ordering::Relaxed)).filter(|&c| c > 0),
@@ -1200,6 +1207,7 @@ mod tests {
             vram: usage(9 * GB, 15 * GB),
             shared: usage(GB / 2, 16 * GB),
             pressure_level: 0,
+            ram_available: Some(6 * GB),
             commit_left: Some(20 * GB),
             compiling: 0,
             startup: false,
@@ -1264,7 +1272,7 @@ mod tests {
         let [vram, memory, shared, shaders] = on;
         [
             vram.then_some(Cause::Vram { usage: usage(15 * GB, 15 * GB), fix: VramFix::TextureDetail }),
-            memory.then_some(Cause::LowCommit { left: GB }),
+            memory.then_some(Cause::LowCommit { left: GB, ram: Some(6 * GB) }),
             shared.then_some(Cause::SharedFull { usage: Usage { used: 15 * GB, budget: 16 * GB } }),
             shaders.then_some(Cause::Shaders { left: 50 }),
         ]
@@ -1496,7 +1504,8 @@ mod tests {
         }
         assert_eq!(alerts.shown, Some(AlertKind::Memory));
         let said = alerts.banner(Mode::Auto, &diagnose(&low)).unwrap();
-        assert!(matches!(&said, Notice::Warning { headline, .. } if headline.contains("1.4 GB left")));
+        assert!(matches!(&said, Notice::Warning { headline, detail, .. }
+            if headline.contains("commit limit, 1.4 GB left") && detail.contains("6.0 GB of RAM available")));
         // Solved: while the alert clears it says the same, never something
         // made of the healthy sample's figures.
         let fine = healthy();
@@ -1764,7 +1773,7 @@ mod tests {
             assert!(text.chars().any(|ch| ch.is_ascii_lowercase()), "{text:?}");
             for word in text.split(|c: char| !c.is_ascii_alphabetic()).filter(|word| word.len() > 1) {
                 assert!(
-                    matches!(word, "CPU" | "GPU" | "VRAM" | "FPS" | "GB") || word != word.to_ascii_uppercase(),
+                    matches!(word, "CPU" | "GPU" | "RAM" | "VRAM" | "FPS" | "GB") || word != word.to_ascii_uppercase(),
                     "{text}"
                 );
             }

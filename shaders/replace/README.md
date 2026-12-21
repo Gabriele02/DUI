@@ -201,7 +201,7 @@ A view declared with `positions` adds to the interface:
 - `u<248+k> space1`, the instance array of the top level bound at `t<248+k>`: dword i, for `InstanceIndex` i, is the
   pool offset of the copy of the instance's bottom level, or `0xFFFFFFFF` (none: no host structure, or its copy
   refused for want of room);
-- `u254 space1`, the pool (one for all views). A copy: dword 0 the geometries G, dwords 1 to G the first triangle
+- `u254 space1`, the pool (one for all views). An expanded copy uses dword 0 the geometries G, dwords 1 to G the first triangle
   of each geometry, dword G + 1 the triangles; from byte 4 (G + 2) 36 bytes a triangle, for primitive p of
   geometry g at `4 (G + 2) + 36 (first[g] + p)`: its three vertices' `float3` in the order of the triangle's
   indices, after the geometry's Transform3x4 (the bottom level's space, as `ObjectToWorld3x4` takes it). The
@@ -211,10 +211,18 @@ A view declared with `positions` adds to the interface:
   with positions, 3b + 2 normals of length 0; at 12 lanes at the facing test, at 13 lanes passing it. The
   diagnostics report prints them per frame.
 
+Use `rt_triangle.hlsli` to read both copy layouts. It returns three byte addresses or `RT_NONE`.
+With `LARP_RT_INDEXED_POSITIONS=1` the host checks all loaded position readers against the DXIL
+digests embedded at build time. For a smaller mixed copy it writes the dwords `0, G`, followed by G
+triples of triangle count, triangle byte offset and vertex byte offset. Both offsets are relative to the copy.
+A zero vertex offset means 36 bytes per triangle as above. Otherwise a triangle holds two dwords
+`i0 | (i1 << 16), i2` indexing an array of transformed `float3` values. At most 65,536 vertices
+can use that representation. Clones need no offset fixups.
+
 All three are root UAVs (`RWByteAddressBuffer`), read only but the counters: the pool is written on one list
 and read on others, on both queues, so it stays in unordered access. Root views have no bounds: read an
 instance array only at an index a committed hit of its own top level gives, and a copy only through its
-header (G, and first[g + 1] - first[g] triangles in geometry g). The arrays and copies stay as the top level
+header (check the geometry count and the selected geometry’s triangle count). The arrays and copies stay as the top level
 and bottom level the dispatch is bound to were built.
 
 A container that reads them but whose `.views` does not declare `positions` is refused at its program's first

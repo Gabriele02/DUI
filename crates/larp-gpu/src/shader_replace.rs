@@ -470,6 +470,28 @@ fn files() -> &'static Replacements {
     FOLDER.get().and_then(|f| f.as_ref().ok()).expect("shader_replace::open succeeded at the start")
 }
 
+/// Opt in only at startup and only with matching position readers. All
+/// replacement containers have already had their DXIL digest verified.
+pub fn configure_rt_positions(known: &str) {
+    if std::env::var("LARP_RT_INDEXED_POSITIONS").as_deref() != Ok("1") {
+        return;
+    }
+    let readers = files().files.values().filter(|file| reads_positions(file) || file.views.iter().any(|v| v.positions));
+    let mut count = 0;
+    for reader in readers {
+        let id = u128::from_le_bytes(reader.bytes[4..20].try_into().unwrap());
+        if !known.split_ascii_whitespace().any(|s| u128::from_str_radix(s, 16) == Ok(id)) {
+            tracing::warn!("RT positions: unknown reader, keeping expanded triangles");
+            return;
+        }
+        count += 1;
+    }
+    if count > 0 {
+        crate::rt::enable_indexed_positions();
+        tracing::info!(count, "RT positions: verified indexed readers");
+    }
+}
+
 /// A deterministic digest of every active shader replacement (bytes, `.views`,
 /// and `.interface`), for the pipeline warm manifest (`pipeline::manifest`).
 pub(crate) fn identity() -> [u8; 32] {

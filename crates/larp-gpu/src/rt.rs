@@ -397,10 +397,10 @@ const COUNTS_DWORDS: u32 = POSITION_COUNTS_AT + POSITION_COUNTS;
 /// bytes in a reserved pool ([`Span`]): they are mapped while it lives. A pass writes a copy or
 /// an array before anything reads it, so a chunk mapped anew holds nothing that is read.
 ///
-/// A copy: dword 0 the geometries G, dwords 1 to G the first triangle of each geometry, dword
+/// An expanded copy: dword 0 the geometries G, dwords 1 to G the first triangle of each geometry, dword
 /// G + 1 the triangles; from byte 4 (G + 2) 36 bytes a triangle, its three vertices' float3 in
 /// the order of its indices, after the geometry's Transform3x4 (the bottom level's space). An
-/// array: one dword an instance, in the top level's instance order: the pool offset of the
+/// indexed copy starts with zero (see PositionLayout). An array: one dword an instance, in the top level's instance order: the pool offset of the
 /// copy of the bottom level the instance names, or [`NONE`].
 pub(crate) struct Range {
     at: u64,
@@ -506,6 +506,7 @@ impl Pool {
             self.copies += 1;
             self.copy_bytes += len;
             self.triangles += triangles;
+            self.note_position_savings();
         }
         Some(Range { at, len, triangles, array, span: None })
     }
@@ -522,7 +523,14 @@ impl Pool {
             self.copies -= 1;
             self.copy_bytes -= r.len;
             self.triangles -= r.triangles;
+            self.note_position_savings();
         }
+    }
+
+    fn note_position_savings(&self) {
+        // Compare live allocations to the expanded payload, excluding the
+        // original header and padding. Reuse keeps the initial allocation size.
+        POSITION_SAVINGS.store((36 * self.triangles).saturating_sub(self.copy_bytes), Ordering::Relaxed);
     }
 }
 
@@ -570,10 +578,58 @@ fn triangles_of(d: &D3D12_RAYTRACING_GEOMETRY_DESC) -> u32 {
     }
 }
 
-/// The bytes of a copy of `geometries`, with their triangles.
-fn copy_len(geometries: &[D3D12_RAYTRACING_GEOMETRY_DESC]) -> (u64, u64) {
-    let triangles: u64 = geometries.iter().map(|g| u64::from(triangles_of(g))).sum();
-    (4 * (geometries.len() as u64 + 2) + 36 * triangles, triangles)
+static INDEXED_POSITIONS: OnceLock<bool> = OnceLock::new();
+
+pub(crate) fn enable_indexed_positions() {
+    let _ = INDEXED_POSITIONS.set(true);
+}
+
+fn position_index_size(format: DXGI_FORMAT) -> u32 {
+    match format {
+        DXGI_FORMAT_R16_UINT => 2,
+        DXGI_FORMAT_R32_UINT => 4,
+        _ => 0,
+    }
+}
+
+/// One transformed float3 per vertex plus two dwords per triangle.
+/// Preserve the original expanded representation wherever it is smaller.
+fn indexed_bytes(indexed: bool, vertices: u32, triangles: u32) -> Option<u64> {
+    let bytes = 12 * u64::from(vertices) + 8 * u64::from(triangles);
+    (indexed && (1..=65536).contains(&vertices) && bytes < 36 * u64::from(triangles)).then_some(bytes)
+}
+
+/// Mixed copies start with [0, G], then G records [triangles, data, vertices].
+/// Offsets are relative to the copy and a zero vertex offset denotes expanded
+/// data. The marker is safe for old readers (zero geometries). No empty BLAS
+/// has a copy. Both layouts can be relocated with the same opaque COPY pass.
+struct PositionLayout {
+    bytes: u64,
+    triangles: u64,
+    data_start: u64,
+}
+
+fn position_layout(geometries: &[D3D12_RAYTRACING_GEOMETRY_DESC], indexed: bool) -> PositionLayout {
+    let mut triangles = 0;
+    let mut payload = 0;
+    for d in geometries {
+        let count = u64::from(triangles_of(d));
+        triangles += count;
+        if indexed {
+            // SAFETY: job geometries are triangle descriptions.
+            let t = unsafe { d.Anonymous.Triangles };
+            payload += indexed_bytes(position_index_size(t.IndexFormat) != 0, t.VertexCount, count as u32)
+                .unwrap_or(36 * count);
+        }
+    }
+    let n = geometries.len() as u64;
+    let expanded = 8 + 4 * n + 36 * triangles;
+    let header = 8 + 12 * n;
+    if indexed && header + payload < expanded {
+        PositionLayout { bytes: header + payload, triangles, data_start: header }
+    } else {
+        PositionLayout { bytes: expanded, triangles, data_start: 0 }
+    }
 }
 
 /// Positions' counts ([`POS`]): copies written (and of them in their own range again), their
@@ -3035,6 +3091,7 @@ fn slab_counts() -> (u64, u64, usize, u64, usize) {
 }
 
 static POSITIONS_USED: AtomicU64 = AtomicU64::new(0);
+static POSITION_SAVINGS: AtomicU64 = AtomicU64::new(0);
 static WHOLE_POSITIONS: AtomicU64 = AtomicU64::new(0);
 static WHOLE_BLOCKS: AtomicU64 = AtomicU64::new(0);
 static LIVE_TABLES: AtomicU64 = AtomicU64::new(0);
@@ -3069,6 +3126,8 @@ pub(crate) struct RtMemory {
     pub title_in_slabs: u64,
     pub positions_held: u64,
     pub positions_used: u64,
+    pub position_savings: u64,
+    pub position_refusals: u64,
     pub blocks_held: u64,
     pub transient: u64,
     pub live_tables: u64,
@@ -3091,6 +3150,8 @@ pub(crate) fn memory() -> RtMemory {
         title_in_slabs: s.title,
         positions_held: crate::sparse::held(Class::Positions) + get(&WHOLE_POSITIONS),
         positions_used: get(&POSITIONS_USED),
+        position_savings: get(&POSITION_SAVINGS),
+        position_refusals: get(&POS[X_REFUSED]) + get(&POS[X_ARRAYS_REFUSED]),
         blocks_held: crate::sparse::held(Class::Structures) + get(&WHOLE_BLOCKS),
         transient: get(&TRANSIENT),
         live_tables: get(&LIVE_TABLES),
@@ -3879,6 +3940,8 @@ struct Job {
     count: u32,
     /// Bottom level: the geometry descriptions (host addresses).
     geometries: Vec<D3D12_RAYTRACING_GEOMETRY_DESC>,
+    /// Offset chosen while sizing this build's position copy. Zero means expanded.
+    position_data_start: u64,
     /// Bottom level: packed index buffers to decode (geometry, source, triangles, corner swap, ib bytes).
     decodes: Vec<(usize, (u64, u64), u32, bool, u32)>,
     /// Bottom level: quantised positions (vertex format 16) to decode (geometry, source of the
@@ -4760,6 +4823,7 @@ fn job(dest: u64, inputs: u64) -> Option<Job> {
         flags,
         count,
         geometries: Vec::new(),
+        position_data_start: 0,
         decodes: Vec::new(),
         positions: Vec::new(),
         transforms: Vec::new(),
@@ -6149,7 +6213,9 @@ fn record_jobs(
             let range = if job.top {
                 job.array.clone()
             } else {
-                let (len, triangles) = copy_len(&job.geometries);
+                let PositionLayout { bytes: len, triangles, data_start } =
+                    position_layout(&job.geometries, *INDEXED_POSITIONS.get_or_init(|| false));
+                job.position_data_start = data_start;
                 let own = previous.as_ref()
                     .filter(|s| !s.top && s.gpu == gpu)
                     .and_then(|s| s.range.clone())
@@ -7094,23 +7160,23 @@ fn write_copies(copies: &Copies, l: &HostList, jobs: &[Job], writes: &[(usize, A
         }
         let job = &jobs[*k];
         let geometries = job.geometries.len() as u32;
+        let mut data = job.position_data_start;
         let mut first = 0u32;
         for (g, d) in job.geometries.iter().enumerate() {
             let triangles = triangles_of(d);
             // SAFETY: triangle descriptions (`geometry` makes only those).
             let t = unsafe { d.Anonymous.Triangles };
-            let index_size = match t.IndexFormat {
-                DXGI_FORMAT_R16_UINT => 2,
-                DXGI_FORMAT_R32_UINT => 4,
-                _ => 0,
-            };
+            let index_size = position_index_size(t.IndexFormat);
             // (a view nothing reads, where a geometry has no such buffer: the vertices', or the
             // pool's)
             let any = if t.VertexBuffer.StartAddress != 0 { t.VertexBuffer.StartAddress } else { copies.gpu };
             let (vb, vbias) = align(any);
             let (ib, ibias) = align(if index_size != 0 && t.IndexBuffer != 0 { t.IndexBuffer } else { any });
             let (tf, tbias) = align(if t.Transform3x4 != 0 { t.Transform3x4 } else { any });
-            let groups = triangles.div_ceil(64).clamp(1, MOST_GROUPS);
+            let packed = indexed_bytes(data != 0 && index_size != 0, t.VertexCount, triangles);
+            let vertices_at = if packed.is_some() { data + 8 * u64::from(triangles) } else { 0 };
+            let work = if packed.is_some() { triangles.max(t.VertexCount) } else { triangles };
+            let groups = work.div_ceil(64).clamp(1, MOST_GROUPS);
             let constants = [
                 triangles,
                 first,
@@ -7125,10 +7191,14 @@ fn write_copies(copies: &Copies, l: &HostList, jobs: &[Job], writes: &[(usize, A
                 u32::from(t.Transform3x4 != 0),
                 tbias,
                 groups * 64,
-                0,
-                0,
+                data as u32,
+                vertices_at as u32,
                 0,
             ];
+            if data != 0 {
+                data += packed.unwrap_or(36 * u64::from(triangles));
+                debug_assert!(data <= range.len);
+            }
             let output = copies.gpu + range.at;
             let [bind_vb, bind_ib, bind_tf, bind_out] = changed_position_views(&mut previous_views, [vb, ib, tf, output]);
             // SAFETY: an open list; the inputs live while the list holds them (their copies, the
@@ -7650,7 +7720,7 @@ cbuffer C : register(b0) {
     uint triangles; uint first; uint geometry; uint geometries;
     uint format; uint stride; uint vertices; uint vbias;
     uint index_size; uint ibias; uint transform; uint tbias;
-    uint threads; uint unused0; uint unused1; uint unused2;
+    uint threads; uint data_at; uint vertices_at; uint unused2;
 };
 ByteAddressBuffer vb : register(t0);
 ByteAddressBuffer ib : register(t1);
@@ -7709,25 +7779,40 @@ float3 placed(float3 p, float4 r0, float4 r1, float4 r2) {
 [numthreads(64, 1, 1)]
 void main(uint3 id : SV_DispatchThreadID) {
     if (id.x == 0u) {
-        if (geometry == 0u) outb.Store(0u, geometries);
-        outb.Store(4u + 4u * geometry, first);
-        if (geometry + 1u == geometries) outb.Store(8u + 4u * geometry, first + triangles);
+        if (data_at != 0u) {
+            if (geometry == 0u) outb.Store2(0u, uint2(0, geometries));
+            outb.Store3(8u + 12u * geometry, uint3(triangles, data_at, vertices_at));
+        } else {
+            if (geometry == 0u) outb.Store(0u, geometries);
+            outb.Store(4u + 4u * geometry, first);
+            if (geometry + 1u == geometries) outb.Store(8u + 4u * geometry, first + triangles);
+        }
     }
     float4 r0 = float4(0.0, 0.0, 0.0, 0.0);
     float4 r1 = float4(0.0, 0.0, 0.0, 0.0);
     float4 r2 = float4(0.0, 0.0, 0.0, 0.0);
-    if (transform != 0u && id.x < triangles) {
+    uint points = vertices_at != 0u ? vertices : triangles;
+    if (transform != 0u && id.x < points) {
         r0 = asfloat(tf.Load4(tbias));
         r1 = asfloat(tf.Load4(tbias + 16u));
         r2 = asfloat(tf.Load4(tbias + 32u));
     }
-    uint area = 4u * (geometries + 2u);
+    if (vertices_at != 0u) {
+        for (uint v = id.x; v < vertices; v += threads)
+            outb.Store3(vertices_at + 12u * v, asuint(placed(vertex(v), r0, r1, r2)));
+        for (uint k = id.x; k < triangles; k += threads) {
+            uint3 idx = min(indices_of(3u * k), vertices - 1u);
+            outb.Store2(data_at + 8u * k, uint2(idx.x | (idx.y << 16u), idx.z));
+        }
+        return;
+    }
+    uint area = data_at != 0u ? data_at : 4u * (geometries + 2u) + 36u * first;
     for (uint t = id.x; t < triangles; t += threads) {
         uint3 idx = indices_of(3u * t);
         float3 p0 = placed(vertex(idx.x), r0, r1, r2);
         float3 p1 = placed(vertex(idx.y), r0, r1, r2);
         float3 p2 = placed(vertex(idx.z), r0, r1, r2);
-        uint at = area + 36u * (first + t);
+        uint at = area + 36u * t;
         outb.Store3(at, asuint(p0));
         outb.Store3(at + 12u, asuint(p1));
         outb.Store3(at + 24u, asuint(p2));
@@ -9194,6 +9279,56 @@ mod meshlet_bounds_tests {
                 assert_eq!(to_u32s(actual), expected, "format {format}, biases {vbias}/{ibias}, indices {index_size}");
             }
         }
+
+        // Use the same address decoder as the six replacement shaders.
+        // Move each copy by 16 bytes to cover the clone/compaction path.
+        let reader = concat!(
+            "#define RT_NONE 4294967295u\nByteAddressBuffer rt_pool : register(t0);\n",
+            include_str!("../../../shaders/replace/rt_triangle.hlsli"),
+            r"
+            RWByteAddressBuffer output : register(u0);
+            cbuffer Args : register(b0) { uint base; uint geometry; uint count; uint pad; };
+            [numthreads(1,1,1)]
+            void main() {
+                for (uint k = 0; k < count; ++k) {
+                    uint3 a = rt_triangle(base, geometry, k);
+                    if (a.x == RT_NONE) { output.Store(36*k, RT_NONE); continue; }
+                    output.Store3(36*k, rt_pool.Load3(a.x));
+                    output.Store3(36*k+12, rt_pool.Load3(a.y));
+                    output.Store3(36*k+24, rt_pool.Load3(a.z));
+                }
+            }"
+        );
+        let shape = super::RootShape { constants: 4, srvs: 1, uavs: 1 };
+        let read = pass(&host.device, "test RT position reader", reader, &shape).expect("reader PSO");
+        for width in [2, 4] {
+            let mut input = vec![0u8; 160];
+            // Four vertices, three triangles, one out-of-range index.
+            for (i, index) in [1u32, 0, 3, 0, 2, 1, 2, 1, 65535].into_iter().enumerate() {
+                input[i*width..(i+1)*width].copy_from_slice(&index.to_le_bytes()[..width]);
+            }
+            for i in 0..12 {
+                let at = 48 + i*4;
+                input[at..at+4].copy_from_slice(&(i as f32 * 0.125 - 2.0).to_le_bytes());
+                input[at+48..at+52].copy_from_slice(&((i+1) as f32).to_le_bytes());
+            }
+            let mut args = [3,0,0,1,6,12,4,48,width as u32,0,1,96,64,0,0,0];
+            let plain = dispatch(&triangles, 3, &input, &args, 120);
+            args[13] = 20;
+            args[14] = 44;
+            let indexed = dispatch(&triangles, 3, &input, &args, 96);
+            assert_eq!(&indexed[92..], &[0xee; 4]);
+            args[14] = 0;
+            let expanded = dispatch(&triangles, 3, &input, &args, 128);
+            for copy in [&plain, &indexed, &expanded] {
+                let mut relocated = vec![0u8; 16];
+                relocated.extend_from_slice(copy);
+                let got = dispatch(&read, 1, &relocated, &[16,0,4,0], 144);
+                assert_eq!(&got[..108], &plain[12..]);
+                assert_eq!(&got[108..112], &[0xff; 4]);
+                assert_eq!(dispatch(&read, 1, &relocated, &[16,1,1,0], 4), [0xff; 4]);
+            }
+        }
     }
 }
 #[cfg(test)]
@@ -9201,10 +9336,40 @@ mod triangles_shader_tests {
     use super::*;
 
     #[test]
+    fn indexed_positions_preserve_large_and_unshared_geometry() {
+        assert_eq!(indexed_bytes(true, 65536, 65536), Some(20 * 65536));
+        assert_eq!(indexed_bytes(true, 65537, 65536), None);
+        assert_eq!(indexed_bytes(true, 3, 1), None);
+        assert_eq!(indexed_bytes(false, 4, 100), None);
+        assert_eq!(position_index_size(DXGI_FORMAT_R16_UINT), 2);
+        assert_eq!(position_index_size(DXGI_FORMAT_R32_UINT), 4);
+        assert_eq!(position_index_size(DXGI_FORMAT_UNKNOWN), 0);
+        assert_eq!(position_index_size(DXGI_FORMAT_R32G32B32_FLOAT), 0);
+        let make = |vertices, indices| D3D12_RAYTRACING_GEOMETRY_DESC {
+            Type: D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES,
+            Flags: D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE,
+            Anonymous: D3D12_RAYTRACING_GEOMETRY_DESC_0 {
+                Triangles: D3D12_RAYTRACING_GEOMETRY_TRIANGLES_DESC {
+                    VertexCount: vertices, IndexCount: indices, IndexFormat: DXGI_FORMAT_R32_UINT,
+                    VertexBuffer: D3D12_GPU_VIRTUAL_ADDRESS_AND_STRIDE { StartAddress: 16, StrideInBytes: 12 },
+                    ..Default::default()
+                },
+            },
+        };
+        let mixed = [make(4, 30), make(3, 3), make(0, 0)];
+        let layout = position_layout(&mixed, true);
+        assert_eq!((layout.data_start, layout.bytes, layout.triangles), (44, 44 + 128 + 36, 11));
+        assert_eq!(position_layout(&mixed, false).bytes, 20 + 36 * 11);
+        // One triangle with two shared vertices only saves four bytes
+        // before header overhead. Keep the original format.
+        assert_eq!(position_layout(&[make(2, 3)], true).data_start, 0);
+    }
+
+    #[test]
     fn triangles_shader_hoists_transform_loads_and_compiles() {
         let loop_pos = TRIANGLES.find("for (uint t = id.x;").expect("triangle loop present");
         let (before_loop, in_loop) = TRIANGLES.split_at(loop_pos);
-        assert!(before_loop.contains("if (transform != 0u && id.x < triangles)"));
+        assert!(before_loop.contains("if (transform != 0u && id.x < points)"));
         assert_eq!(before_loop.matches("tf.Load4(").count(), 3);
         assert_eq!(in_loop.matches("tf.Load4(").count(), 0);
 

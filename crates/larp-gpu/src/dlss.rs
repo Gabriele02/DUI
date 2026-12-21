@@ -194,10 +194,17 @@ pub fn render_pools_ready(width: u32, height: u32) {
     }
 }
 
+/// Fixed display size for the direct presentation profile. This may be
+/// queried by the settings hooks before the peer D3D12 device exists.
+pub(crate) fn direct_output() -> Option<(u32, u32)> {
+    crate::fsr_igpu::direct().then_some((1920, 1080))
+}
+
 /// Series S needs the enlarged pools even when the output is a stock size.
 /// Limit native mode to the output presets through 1440p.
 fn native_allowed(console: Console, upscaler: u32, output: Option<(u32, u32)>) -> bool {
     console == Console::SeriesX
+        || (upscaler == FSR && output == Some((1280, 720)) && crate::fsr_igpu::direct())
         || (upscaler == DLSS
             && matches!(output, Some((1280, 720 | 800) | (1664, 936) | (1680, 1050) | (1920, 1080 | 1200) | (2560, 1440))))
 }
@@ -1321,6 +1328,9 @@ pub extern "system" fn query(context: *mut *mut c_void, desc: *mut u8) -> u32 {
                 return FFX_PARAMETER;
             }
             // As FSR: 8 times the ratio of pixel areas.
+            // A direct title sees a 1:1 copy. Jitter must cover the final
+            // display-to-render area ratio of the temporal upscaler.
+            let display = direct_output().map_or(display, |(width, _)| width);
             let count = (8.0f32 * (display as f32 / render as f32).powf(2.0)) as i32;
             // SAFETY: the title's out pointer.
             unsafe { out.write(count) };

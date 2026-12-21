@@ -28,6 +28,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use windows::core::Interface;
+use windows::Win32::Graphics::Direct3D12::*;
 
 use crate::ffx::{self, Header};
 use crate::object::This;
@@ -98,6 +99,69 @@ const HIGH_DYNAMIC_RANGE: u32 = 1 << 0;
 const DISPLAY_RESOLUTION_MV: u32 = 1 << 1;
 const MV_JITTERED: u32 = 1 << 2;
 const DEPTH_INVERTED: u32 = 1 << 3;
+const AUTO_EXPOSURE: u32 = 1 << 5;
+
+/// Temporal upscale of the final SDR scene on the display adapter.
+pub(crate) struct LateUpscaler {
+    runtime: Runtime,
+    render: [u32; 2],
+    size: [u32; 2],
+}
+
+impl LateUpscaler {
+    pub(crate) fn new(render: [u32; 2], size: [u32; 2], inverted: bool, jittered: bool) -> Result<Self, String> {
+        let api = ffx::api().ok_or("no FidelityFX runtime")?;
+        let mut backend = ffx::backend().ok_or("no FidelityFX device")?;
+        if crate::fsr_igpu::device().is_none() || ffx::device_removed() {
+            return Err("iGPU unavailable".into());
+        }
+        let mut desc = CreateUpscale {
+            header: Header { kind: ffx::CREATE_UPSCALE, next: &mut backend.header },
+            flags: AUTO_EXPOSURE | if inverted { DEPTH_INVERTED } else { 0 } | if jittered { MV_JITTERED } else { 0 },
+            max_render: render,
+            max_upscale: size,
+            message: Some(message),
+        };
+        let mut handle = std::ptr::null_mut();
+        // SAFETY: the live device and description chain belong to this call.
+        let result = unsafe { (api.create)(&mut handle, &mut desc.header, std::ptr::null()) };
+        if result != ffx::OK || handle.is_null() {
+            return Err(format!("late upscale context creation returned {result}"));
+        }
+        CREATED.fetch_add(1, Relaxed);
+        let provider = ffx::provider(&mut handle);
+        tracing::info!(?render, ?size, ?provider, "FSR iGPU: late upscale context made");
+        *RUNNING.lock().unwrap_or_else(|e| e.into_inner()) = provider;
+        Ok(Self { runtime: Runtime { context: Mutex::new(Upscaler { handle, gap: true }) }, render, size })
+    }
+
+    pub(crate) fn run(&mut self, list: &ID3D12GraphicsCommandList, color: &ID3D12Resource, depth: &ID3D12Resource,
+                      vectors: &ID3D12Resource, output: &ID3D12Resource, info: &crate::fsrfg::Frame) -> Result<(), String> {
+        let api = ffx::api().ok_or("no FidelityFX runtime")?;
+        if ffx::device_removed() || info.render != self.render || info.size != self.size {
+            self.runtime.missed();
+            return Err("late upscale device or frame size changed".into());
+        }
+        let mut resources = [ffx::Resource::NONE; 7];
+        for (i, resource) in [color, depth, vectors].into_iter().enumerate() {
+            resources[i] = ffx::resource(resource, ffx::STATE_COMPUTE_READ);
+        }
+        resources[OUTPUT] = ffx::resource(output, ffx::STATE_UNORDERED_ACCESS);
+        let mut context = self.runtime.context.lock().unwrap_or_else(|e| e.into_inner());
+        let (result, _) = context.record(info.reset, |handle, reset| {
+            let mut dispatch = DispatchUpscale {
+                header: Header::new(ffx::DISPATCH_UPSCALE), command_list: list.as_raw(), resources,
+                jitter: info.jitter, vectors_scale: info.vectors_scale, render: info.render, upscale: info.size,
+                sharpen: u8::from(crate::sharpen::strength() > 0.0), sharpness: crate::sharpen::strength(),
+                frame_ms: info.frame_ms, pre_exposure: 1.0, reset: u8::from(reset), planes: info.planes,
+                fov: info.fov, meters: 1.0, flags: 0,
+            };
+            // SAFETY: all textures and the list belong to the context's device.
+            unsafe { (api.dispatch)(handle, &mut dispatch.header) }
+        });
+        if result == ffx::OK { Ok(()) } else { Err(format!("late upscale returned {result}")) }
+    }
+}
 
 /// The runtime's answer, at the first ask.
 static PREPARED: OnceLock<Result<String, String>> = OnceLock::new();
@@ -139,6 +203,16 @@ pub fn version() -> Option<String> {
 struct Runtime {
     /// One caller at a time (`crate::ffx::Api`).
     context: Mutex<Upscaler>,
+}
+
+struct RemoteUpscale(crate::fsr_igpu::Registration, Arc<Runtime>);
+
+impl Drop for RemoteUpscale {
+    fn drop(&mut self) {
+        if !self.0.job.submitted() {
+            self.1.missed();
+        }
+    }
 }
 
 // Only a successful dispatch can consume a pending reset. Keep it per
@@ -243,6 +317,9 @@ pub(crate) fn create(desc: *const u8) -> (Context, u32) {
     let _zone = larp_tracy::zone!("upscaler: FSR context");
     // SAFETY: the title's description of this type.
     let title = unsafe { desc.cast::<CreateUpscale>().read_unaligned() };
+    if crate::fsr_igpu::direct() {
+        return (Context { runtime: None }, ffx::OK);
+    }
     let refused = |why: &str, result: u32| {
         REFUSED.fetch_add(1, Relaxed);
         tracing::error!(
@@ -374,6 +451,84 @@ fn fsr_sharpening<T>(mode: crate::sharpen::Mode, strength: f32, prepare: impl Fn
     (strength, None)
 }
 
+fn direct_dispatch(title: DispatchUpscale, ctx_flags: u32, title_list: This) -> u32 {
+    let named = title.resources.map(|r| r.resource as This);
+    let mut code = ffx::ERROR;
+    let mut ran = false;
+    crate::list::with_state(title_list, |list, _| {
+        ran = true;
+        let copied = if title.render == title.upscale && title.render == [1280, 720] {
+            native_copy(list, &title, named)
+        } else {
+            Err(format!("expected native 720p, got {:?} -> {:?}", title.render, title.upscale))
+        };
+        if let Err(why) = copied {
+            tracing::error!(%why, "FSR iGPU: title passthrough failed");
+            crate::dlssfg::missed_upscale(Some(title_list));
+            once_failed("title passthrough", ffx::ERROR);
+            return;
+        }
+        crate::dlssfg::dispatched(list, title_list, &crate::dlssfg::Dispatched {
+            depth: named[1], vectors: named[2], render: title.render, upscale: title.upscale,
+            vectors_scale: title.vectors_scale, jitter: title.jitter, reset: title.reset != 0,
+            planes: title.planes, fov: title.fov, depth_inverted: ctx_flags & DEPTH_INVERTED != 0,
+            vectors_jittered: ctx_flags & MV_JITTERED != 0,
+            vectors_at_output: ctx_flags & DISPLAY_RESOLUTION_MV != 0,
+        });
+        EVALUATED.fetch_add(1, Relaxed);
+        code = ffx::OK;
+    });
+    if !ran {
+        crate::dlssfg::missed_upscale(None);
+        SKIPPED.fetch_add(1, Relaxed);
+    }
+    code
+}
+
+fn native_copy(list: &crate::host::HostList, title: &DispatchUpscale, named: [This; 7]) -> Result<(), String> {
+    let source = crate::dlss::input_resource(list, named[0]).ok_or("colour texture unavailable")?;
+    let target = crate::dlss::output_resource(list, named[OUTPUT]).ok_or("output texture unavailable")?;
+    // SAFETY: both resources belong to this list and are alive.
+    let (a, b) = unsafe { (source.GetDesc(), target.GetDesc()) };
+    static LOGGED: AtomicBool = AtomicBool::new(false);
+    if !LOGGED.swap(true, Relaxed) {
+        tracing::info!(input_format = a.Format.0, output_format = b.Format.0, input = ?[a.Width, u64::from(a.Height)], output = ?[b.Width, u64::from(b.Height)], "FSR iGPU: native title textures");
+    }
+    if source == target { return Ok(()) }
+    for desc in [a, b] {
+        if desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || desc.DepthOrArraySize != 1 || desc.MipLevels != 1
+            || desc.SampleDesc.Count != 1 || desc.Width < u64::from(title.render[0]) || desc.Height < title.render[1] {
+            return Err("title texture does not match the native render rectangle".into());
+        }
+    }
+    if a.Format != b.Format || a.Width != b.Width || a.Height != b.Height || a.SampleDesc.Quality != b.SampleDesc.Quality {
+        return Err("native 720p requires matching colour textures".into());
+    }
+    use crate::barriers::{ACCESS_COPY_SOURCE, ACCESS_COPY_DEST, around, record_textures};
+    let mut read = Vec::new();
+    let mut restore = Vec::new();
+    for (i, resource, access) in [(0, source, ACCESS_COPY_SOURCE), (OUTPUT, target, ACCESS_COPY_DEST)] {
+        let copy = crate::resource::host_copy(named[i]).ok_or("title texture has no host copy")?;
+        if copy.texture != *resource { return Err("title texture has unexpected alias".into()) }
+        if copy.rest().is_none() {
+            let [mips, slices, planes] = copy.shape();
+            for sub in 0..mips * slices * planes {
+                let layout = list.layout_of_now(&copy, sub).ok_or("title texture layout unavailable")?;
+                let [to, back] = around(resource, [sub, 0, 0, 0, 0, 0], layout, access);
+                read.push(to);
+                restore.push(back);
+            }
+        }
+        list.uses(named[i], &copy, access);
+    }
+    list.flush_pending_barriers();
+    record_textures(&list.list, &read);
+    // SAFETY: identical resource formats and shapes, in copy states.
+    unsafe { list.list.CopyResource(target, source) };
+    record_textures(&list.list, &restore);
+    Ok(())
+}
+
 /// `ffxDispatch` on an FSR context: the title's description recorded by the
 /// runtime into the title's host list where the dispatch stands, with the
 /// host list and host resources in place of the title's (each described as
@@ -383,8 +538,12 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
     let _zone = larp_tracy::zone!("upscaler: FSR dispatch");
     // SAFETY: the title's description of this type.
     let title = unsafe { desc.cast::<DispatchUpscale>().read_unaligned() };
+    if crate::fsr_igpu::direct() {
+        return direct_dispatch(title, ctx_flags, title_list);
+    }
     let mut code = ffx::ERROR;
     let mut ran = false;
+    let remote = crate::fsr_igpu::device().is_some();
     crate::list::with_state(title_list, |list, state| {
         ran = true;
         // A refused context can still receive dispatches. Resolve the list
@@ -407,7 +566,7 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
                 OUTPUT => crate::dlss::output_resource(list, named[i]),
                 _ => crate::dlss::input_resource(list, named[i]),
             },
-            |i| !named[i].is_null() && crate::resource::host_side(named[i]).is_some(),
+            |i| !remote && !named[i].is_null() && crate::resource::host_side(named[i]).is_some(),
             |i, from, to| crate::barriers::title_transition(list, named[i] as usize, u32::MAX, from, to),
             |host, stated| {
                 let missing: Vec<usize> = REQUIRED.into_iter().chain([OUTPUT]).filter(|&i| host[i].is_none()).collect();
@@ -425,6 +584,72 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
                     let hdr = ctx_flags & HIGH_DYNAMIC_RANGE != 0;
                     let mode = crate::sharpen::mode();
                     let strength = crate::sharpen::strength();
+                    if remote {
+                        use crate::fsr_igpu::Layout;
+                        use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATES;
+                        // Keep optional holes in the SDK description, but pack
+                        // only actual textures into the transfer buffer.
+                        let mut textures = Vec::new();
+                        for (i, t) in host.iter().enumerate() {
+                            let Some(t) = *t else { continue };
+                            let Some(copy) = crate::resource::host_copy(named[i]) else {
+                                runtime.missed();
+                                return None;
+                            };
+                            let input = i != OUTPUT;
+                            list.uses(named[i], &copy, if input { 0x800 } else { 0x400 });
+                            let layout = if let Some(rest) = copy.rest() {
+                                // own_use makes inputs copy-readable. own_back
+                                // restores the output before our return list.
+                                let state = if input { 0x800 } else if list.compute { rest & 0x40_0e49 } else { rest };
+                                Layout::Legacy(D3D12_RESOURCE_STATES(state as i32))
+                            } else {
+                                let [mips, slices, planes] = copy.shape();
+                                let layouts = (0..mips * slices * planes).map(|sub| list.layout_of_now(&copy, sub)).collect::<Option<Vec<_>>>();
+                                let Some(layouts) = layouts else {
+                                    runtime.missed();
+                                    return None;
+                                };
+                                Layout::Title(layouts)
+                            };
+                            textures.push((t, layout));
+                            list.keep(t);
+                        }
+                        list.note_gpu_work();
+                        list.flush_pending_barriers();
+                        // Native RCAS avoids allocating a second full-size
+                        // sharpening target on the render adapter.
+                        d.sharpen = u8::from(strength > 0.0);
+                        d.sharpness = strength;
+                        let mut context = runtime.context.lock().unwrap_or_else(|e| e.into_inner());
+                        return Some(context.record(title.reset != 0, |handle, reset| {
+                            let recorded = crate::fsr_igpu::record(&list.list, &textures, |peer, local| {
+                                d.reset = u8::from(reset);
+                                d.command_list = peer.as_raw();
+                                let mut local = local.iter();
+                                for (i, h) in host.iter().enumerate() {
+                                    if h.is_some() {
+                                        let state = if i == OUTPUT { ffx::STATE_UNORDERED_ACCESS } else { ffx::STATE_COMPUTE_READ };
+                                        d.resources[i] = ffx::resource(local.next().unwrap(), state);
+                                    }
+                                }
+                                // SAFETY: context, command list and all non-null
+                                // textures belong to the same secondary device.
+                                let result = unsafe { (api.dispatch)(handle, &d.header) };
+                                if result == ffx::OK { Ok(()) } else { Err(format!("upscale returned {result}")) }
+                            });
+                            match recorded {
+                                Ok(job) => {
+                                    list.hold(Box::new(RemoteUpscale(job, runtime.clone())));
+                                    ffx::OK
+                                }
+                                Err(error) => {
+                                    tracing::error!(%error, "FSR iGPU: upscale recording failed");
+                                    ffx::ERROR
+                                }
+                            }
+                        }));
+                    }
                     let (sharpness, external) = fsr_sharpening(mode, strength, || {
                         crate::sharpen::prepare_target(output, hdr, strength, mode)
                     });
@@ -498,6 +723,9 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
             },
         );
     });
+    if remote && code == ffx::OK {
+        crate::list::split_after_fsr(title_list);
+    }
     if !ran {
         if let Some(runtime) = &ctx.runtime {
             runtime.missed();
@@ -526,6 +754,9 @@ pub(crate) fn report(frames: f64) -> String {
 
 #[cfg(test)]
 mod history_tests;
+
+#[cfg(test)]
+mod igpu_tests;
 
 #[cfg(test)]
 mod dispatch_tests {
