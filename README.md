@@ -1,4 +1,31 @@
-# VODKA
+# DUI · Drivin Under Influence
+
+DUI is an independent, experimental Windows build based on [VODKA v0.9.0-rc.4](https://github.com/skuza-oss/vodka/tree/v0.9.0-rc.4) by skuza and contributors. The target setup is a laptop with a discrete GPU for rendering and an integrated GPU driving the internal 1080p display.
+
+The combined profile runs FSR upscaling, 2× frame generation and presentation on the integrated GPU. It also enables indexed ray tracing positions, adjusts streaming and CPU scheduling for city scenes and reports available physical memory separately from Windows commit headroom. It requests 24 rendered FPS, up to 48 with interpolation. Results depend on the scene, hardware and driver.
+
+## Run DUI on Windows
+
+1. Build from this checkout using the [build instructions](#build-from-source). For the portable package, run `.\scripts\build-release.ps1 -SkipInstaller` from PowerShell. Use DXC 1.8.2502.11 from Windows SDK 10.0.26100 to reproduce the shader checksums. Keep the matching `shader-replace` folder with the executable.
+2. Extract the portable package into a new folder. From [scripts](scripts), copy `run-dui.bat`, `run-fsr-city-cpu.bat`, `run-fsr-city.bat` and `run-fsr-direct.bat` beside `vodka.exe`. The BAT files use this folder for data, cache and logs. Existing saves in another installation stay there.
+3. From that folder, run the following commands with the path to your own game directory. The first prepares shaders. The second starts the game.
+
+```powershell
+.\run-dui.bat --prepare "C:\Path To Game\game"
+.\run-dui.bat "C:\Path To Game\game"
+```
+
+Check `logs/fsr-city-rc4.log` for `direct DXGI swap chain` and `RT positions: verified indexed readers`. The streaming target follows the Windows budget. A 5,152 MiB budget gives a 4,991 MiB target. Use the standard executable without the batch overrides to return to your saved settings.
+
+## Project history
+
+`main` contains the combined build. `develop` is for experiments. `upstream` tracks the unmodified VODKA release used as the base. Changes to six replacement shaders require matching shader files and may cause pipeline preparation on the next launch. DUI retains [GPL-3.0-or-later](LICENSE) and the original credits.
+
+The VODKA documentation below includes upstream download links, support channels and benchmarks. Those downloads provide the original VODKA builds. DUI-specific launch instructions are above.
+
+---
+
+## VODKA
 
 **[🌐 vodka.build](https://vodka.build/)** · **[💬 Join VODKA on Fluxer](https://fluxer.gg/KWtkSeP9)** · **[☕ Support on Ko-fi](https://ko-fi.com/skuza)**
 
