@@ -1,4 +1,4 @@
-# DUI · Drivin Under Influence
+# DUI · Driving Under Influence
 
 DUI is an independent, experimental Windows build based on [VODKA v0.9.0-rc.4](https://github.com/skuza-oss/vodka/tree/v0.9.0-rc.4) by skuza and contributors. The target setup is a laptop with a discrete GPU for rendering and an integrated GPU driving the internal 1080p display.
 
@@ -6,14 +6,30 @@ The combined profile runs FSR upscaling, 2× frame generation and presentation o
 
 ## Run DUI on Windows
 
-1. Build from this checkout using the [build instructions](#build-from-source). For the portable package, run `.\scripts\build-release.ps1 -SkipInstaller` from PowerShell. Use DXC 1.8.2502.11 from Windows SDK 10.0.26100 to reproduce the shader checksums. Keep the matching `shader-replace` folder with the executable.
-2. Extract the portable package into a new folder. From [scripts](scripts), copy `run-dui.bat`, `run-fsr-city-cpu.bat`, `run-fsr-city.bat` and `run-fsr-direct.bat` beside `vodka.exe`. The BAT files use this folder for data, cache and logs. Existing saves in another installation stay there.
-3. From that folder, run the following commands with the path to your own game directory. The first prepares shaders. The second starts the game.
+1. Extract [DUI v0.1](https://github.com/Gabriele02/DUI/releases/tag/v0.1) into a separate folder. This experimental Windows x64 package uses the BAT launcher and VODKA 0.9.0-rc.4 runtime. Keep `vodka-dui.exe` and `shader-replace` together.
+2. Open PowerShell in that folder. Download the required runtime libraries from their publishers with the included verification script. Supply your own game directory for preparation and launch.
 
 ```powershell
+.\scripts\get-runtimes.ps1 -Components D3D12,FSR,SDL3
 .\run-dui.bat --prepare "C:\Path To Game\game"
 .\run-dui.bat "C:\Path To Game\game"
 ```
+
+The launcher keeps saves, settings, cache and logs in the portable folder. It also accepts a locally built `vodka.exe`. Existing saves in other installations stay there.
+
+For subsequent launches, double-click `run-dui.bat` if the game folder is available through `LARP_GAME_DIR`, the local or neighboring VODKA launcher configuration, or automatic folder detection. Otherwise supply the folder on the command line. An explicit path takes priority. Use `--prepare` only for offline shader preparation.
+
+If the checkout is under `repo\DUI` and the portable installation is in `DUI` alongside `repo`, running `scripts\run-dui.bat` forwards to the installed copy. This keeps its saves and cache in use.
+
+To compile just the runtime, run these PowerShell commands from the repository root with the [build prerequisites](#build-from-source) installed. Set `DXC` to DXC 1.8.2502.11 from Windows SDK 10.0.26100 to reproduce the pinned shader pack. Run `python -I -B scripts/package-dui.py` after the build to package the portable BAT version.
+
+```powershell
+$env:RUSTFLAGS = '-C target-cpu=x86-64-v3'
+cargo build --locked --release -p larp
+.\target\release\vodka.exe --version
+```
+
+By default Cargo places the executable and its matching `shader-replace` folder under `target\release`. This command leaves the installed build unchanged. The portable installation also needs the runtime libraries and FSR files.
 
 Check `logs/fsr-city-rc4.log` for `direct DXGI swap chain` and `RT positions: verified indexed readers`. The streaming target follows the Windows budget. A 5,152 MiB budget gives a 4,991 MiB target. Use the standard executable without the batch overrides to return to your saved settings.
 
@@ -170,27 +186,25 @@ FSR is also available for both upscaler and frame generator (`frame_generator = 
 
 **Experimental Windows hybrid graphics** — Set `LARP_FSR_IGPU=1` before launch to run the selected FSR effects on a separate D3D12 UMA adapter. The discrete GPU renders the game, composites overlays and presents. Both adapters need shared heaps and fences. If no compatible secondary adapter is available, FSR reports an initialization error. Remove the variable and restart to restore single-GPU operation.
 
-For a portable build, copy [run-fsr-igpu.bat](scripts/run-fsr-igpu.bat) beside the modified `vodka.exe` and the `fsr` folder. Run it with the game directory as its optional argument. Use `--prepare` before the directory for offline shader preparation only. The batch selects Series S, Quality, native RCAS sharpening and FSR 2×. It uses the portable installation's own data and cache folders.
+The [DUI launcher](scripts/run-dui.bat) enables direct presentation and the combined city settings described below. All overrides apply to this process only.
 
 The iGPU holds FSR history and working textures. The render GPU still needs the game's inputs, presentation textures and guide copies. Cross-adapter transfers use system RAM, and waiting for both effects can increase frame time. Check the log for `FSR iGPU: cross-adapter transport ready`, queued dispatches and the frame generation context. The game can skip interpolation during warm-up, cuts or missed presentation deadlines.
 
-**Direct iGPU presentation on the internal display** — Use [run-fsr-direct.bat](scripts/run-fsr-direct.bat) beside the modified executable with the same optional arguments. It enables `LARP_FSR_DIRECT=1` together with `LARP_FSR_IGPU=1`. The profile uses Series S at native 1280×720, SDR, FSR 2× frame generation and a 1920×1080 display surface. Keep Ultrawide disabled in this profile so its automatic monitor resolution cannot override the render size.
+**Direct iGPU presentation on the internal display** — The launcher sets `LARP_FSR_DIRECT=1` and `LARP_FSR_IGPU=1`. The profile uses Series S at native 1280×720, SDR, RCAS sharpening, FSR 2× frame generation and a 1920×1080 display surface. Ultrawide is disabled to keep the render size fixed.
 
 The discrete GPU sends the finished scene, depth, motion vectors and separate HUD to the integrated GPU. With `LARP_FSR_DIRECT_HUD=1`, the batch reduces the game's 4K RGBA8 HUD to 1080p for transfer using one reusable 8 MiB render target. Set that switch to 0 to transfer the original HUD. The integrated GPU runs temporal upscaling after post-processing, then interpolation, HUD composition and DXGI presentation. The game still uses discrete GPU memory for rendering and guide copies. The display queue waits for the transfer. The render queue never waits for a return copy. Windows may transfer the result between adapters if the window is on a screen wired to the discrete GPU.
 
-This experimental path uses the final SDR image without the game's earlier reactive masks. Fine detail, transparency and motion can look different. Menus and frames without matching guides use a spatial stretch. Look for `direct DXGI swap chain`, `one-way upscale submitted` and `generated presents/s` in `logs/fsr-direct.log`. The latter counts successful DXGI calls, which can differ from physical refreshes. To switch back, close the game and run the previous batch file.
+This experimental path uses the final SDR image without the game's earlier reactive masks. Fine detail, transparency and motion can look different. Menus and frames without matching guides use a spatial stretch. Look for `direct DXGI swap chain`, `one-way upscale submitted` and `generated presents/s` in `logs/fsr-city-rc4.log`. The latter counts successful DXGI calls, which can differ from physical refreshes. To switch back, close the game and start the executable without the batch file.
 
-**Optional city profile** — Place [run-fsr-city.bat](scripts/run-fsr-city.bat) next to the direct batch and use the same arguments. It requests 24 real FPS (up to 48 with interpolation), 65% traffic and crowds, a 96 MiB cache for unused mip levels and adaptive mip requests. On a shared 16-thread CPU with automatic worker selection, it also lets one DirectStorage reader temporarily raise its priority for overdue reads. Saved settings are unchanged. Run the direct batch again to remove these overrides.
+**City profile** — The launcher requests 24 real FPS, up to 48 with interpolation, six recording workers and six translation workers. It sets traffic and crowds to 50%, draw distance to 80%, texture detail two levels down and NVIDIA Reflex to Boost. It enables adaptive mip requests, a 96 MiB cache for unused mip levels and a priority boost for overdue DirectStorage reads on eligible shared CPU cores. The preceding session log is retained as `.log.previous`.
 
 Check for `interval=41.667ms` at startup. In the regular build, `same_camera` counts consecutive unchanged camera transforms out of `camera_samples` in each reporting window. A fixed camera can still show motion. `max_queued_read_ms` is the maximum sampled age of pending reads. The hitch log's `dlssfg_ms` includes the CPU time spent handing off and presenting the direct frame, including waits on that thread.
 
-For a CPU comparison on 8-core, 16-thread machines, [run-fsr-city-cpu.bat](scripts/run-fsr-city-cpu.bat) uses six recording and six translation workers and sets crowd and traffic density to 50%. Keep all three batch files together. The display, frame cap, texture quality and draw distance follow the city profile. The CPU profile logs to `logs/fsr-city-cpu.log`. The other direct profiles share `logs/fsr-direct.log`. Each retains the preceding run as `.log.previous`. These counts are experimental and may reduce throughput on some machines.
+**RT memory**
 
-**Optional RT memory profile** — Put [run-fsr-city-rt.bat](scripts/run-fsr-city-rt.bat) beside the original city launcher. In a subfolder named `rt-indexed`, place the new executable, runtime libraries, matching `shader-replace` folder and the updated direct, city and city CPU batch files. Run the new batch with `--prepare` once, then launch it normally. It shares saves and the content-addressed cache with the parent install. The original city CPU launcher still runs its own build.
+The launcher keeps hardware ray tracing enabled and sets `LARP_RT_INDEXED_POSITIONS=1` to store shared triangle vertices once when this reduces storage. Check `logs/fsr-city-rc4.log` for `RT positions: verified indexed readers`. An unrecognized position shader keeps the old format. The memory summary reports `rt_positions_used`, mapped capacity `rt_positions_held`, estimated payload savings `rt_positions_saved_mb` in MiB and cumulative allocation failures `rt_position_refusals`. The estimate compares live allocations to 36 bytes per triangle at allocation time. Actual VRAM use also depends on mapped pages, reuse and other allocations.
 
-The RT profile keeps the CPU profile's display path, hardware ray tracing and frame cap. It sets `LARP_RT_INDEXED_POSITIONS=1` to store shared triangle vertices once when this reduces storage. Check `logs/fsr-city-rt.log` for `RT positions: verified indexed readers`. An unrecognized position shader keeps the old format. The memory summary reports `rt_positions_used`, mapped capacity `rt_positions_held`, estimated payload savings `rt_positions_saved_mb` in MiB and cumulative allocation failures `rt_position_refusals`. The estimate compares live allocations to 36 bytes per triangle at allocation time. Actual VRAM use also depends on mapped pages, reuse and other allocations.
-
-For a side-by-side RC4 build, use [run-fsr-city-rc4.bat](scripts/run-fsr-city-rc4.bat) in the parent folder and install the RC4 executable, runtime libraries, active RC4 shader pack with the six indexed readers, and updated direct, city and city CPU scripts in `rc4-igpu-rt`. This profile shares the parent saves and cache, uses the same city settings and writes `logs/fsr-city-rc4.log`. Use `--prepare` once after upgrading from 0.8.1. The original city RT batch still selects the older build.
+Use the executable with its matching shader pack. Offline preparation writes `logs/prepare-rc4.log`.
 
 When FSR frame generation runs on the integrated display adapter, the RC4 direct profile keeps the render GPU's base margin (1/32 of its Windows budget, at least 160 MiB). For a budget of 5,152 MiB this gives a streaming target of 4,991 MiB. It follows changes in the Windows budget. Local frame generation and XeSS keep the RC4 burst reserve. Look for `target_mb`, `budget_mb` and `at_budget_samples` in the card memory summaries.
 

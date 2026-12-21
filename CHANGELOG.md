@@ -1,5 +1,11 @@
 # Changelog
 
+## DUI v0.1
+
+First experimental Windows x64 portable build of Driving Under Influence, based on [VODKA 0.9.0-rc.4](https://github.com/skuza-oss/vodka/tree/v0.9.0-rc.4). Includes direct iGPU presentation with FSR upscaling and interpolation, indexed RT geometry, memory reporting and a single city profile launcher. Six replacement shaders changed. Run full preparation with the included shader pack after upgrading.
+
+## VODKA history
+
 ## 0.9.0 - Smooth frame pacing, CPU and driving-hitch breakthroughs, NVIDIA clothing/moiré, road headlight, night window & 5120×2160 fixes
 
 **Upgrade from v0.8.1 / v0.8.2.** Keep your existing shader cache. Unchanged translations and driver pipelines stay warm. Both AMD and NVIDIA update the road-headlight and wide-lighting-tile shaders, plus three replacement shaders for specular color and local shadows. On **NVIDIA**, 10,872 graphics programs also refresh once to fix clothing flicker. Allow the one-time startup shader update to finish on first launch.
