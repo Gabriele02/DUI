@@ -1,8 +1,56 @@
 # DUI · Driving Under Influence
 
+> [!NOTE]
+> I won't be able to publish any updates until January 2027 at the earliest.
+
 DUI is an independent, experimental Windows build based on [VODKA v0.9.0-rc.4](https://github.com/skuza-oss/vodka/tree/v0.9.0-rc.4) by skuza and contributors. The target setup is a laptop with a discrete GPU for rendering and an integrated GPU driving the internal 1080p display.
 
 The combined profile runs FSR upscaling, 2× frame generation and presentation on the integrated GPU. It also enables indexed ray tracing positions, adjusts streaming and CPU scheduling for city scenes and reports available physical memory separately from Windows commit headroom. It requests 24 rendered FPS, up to 48 with interpolation. Results depend on the scene, hardware and driver.
+
+## How a frame reaches the laptop display
+
+The [DUI launcher](scripts/run-dui.bat) uses this direct path during gameplay. The HUD travels separately so FSR can interpolate the scene without blending text and icons between frames.
+
+```text
+CPU    Submit rendering commands
+                 |
+                 v
+dGPU   Render the 720p scene with ray tracing   Draw HUD
+                 |                                |
+         Scene, depth and motion vectors      1080p HUD
+                 |                                |
+       ----------|--- shared GPU buffers ---------|----
+                 v                                |
+iGPU   FSR upscale to 1080p                       |
+                 |                                |
+                 v                                |
+       FSR generate an intermediate frame         |
+                 |                                |
+                 v                                |
+       Composite the HUD on both frames <---------+
+                 |
+                 v
+       Present to the built-in display
+```
+
+On a laptop with the internal panel wired to the iGPU, the rendered image already has to reach that GPU. Finishing the frames there avoids copying the 1080p output back to the dGPU for presentation. It also keeps FSR history and working textures out of dedicated VRAM. The transfer still costs bandwidth, and a monitor wired to the dGPU may require another copy.
+
+## Four hours on an Acer Nitro ANV15-41
+
+On December 21, 2026, I played for four hours on an **Acer Nitro ANV15-41** with an AMD Ryzen 7 7735HS, an NVIDIA GeForce RTX 4050 Laptop GPU (6 GB VRAM) and 32 GB of RAM. The integrated Radeon GPU drove the internal 1080p display.
+
+I used the RC4-based profile that became DUI v0.1, with 720p rendering, hardware ray tracing, FSR upscaling to 1080p, 2× frame generation and a 24 FPS render cap.
+
+| Session metric | Average | Median |
+|---|---:|---:|
+| Frames rendered by the game per second | 23.6 | 24.0 |
+| Frames presented per second, including generated frames | 45.7 | 48.0 |
+
+The averages weight 14,108 roughly one-second intervals by duration, including loading screens and periods when interpolation was inactive. The medians describe those same intervals. Presentation counts come from successful DXGI calls and can differ from what the panel displays.
+
+The log recorded **44 frame intervals longer than 100 ms**. The longest (844 ms) coincided with the first upscale. This was one play session without a matching dGPU-only run, so it can't establish how much performance the iGPU added.
+
+When I have time (See note above), I'll add benchmarks comparing the same scenes and settings with FSR upscaling and frame generation running on the iGPU versus the dGPU.
 
 ## Run DUI on Windows
 
@@ -184,7 +232,7 @@ With DLSS, FSR or XeSS, Auto selects Quality on Series S and Performance on Seri
 
 FSR is also available for both upscaler and frame generator (`frame_generator = fsr`, `frame_generation = 2x`). The benchmark figures below count native rendered frames with frame generation disabled.
 
-**Experimental Windows hybrid graphics** — Set `LARP_FSR_IGPU=1` before launch to run the selected FSR effects on a separate D3D12 UMA adapter. The discrete GPU renders the game, composites overlays and presents. Both adapters need shared heaps and fences. If no compatible secondary adapter is available, FSR reports an initialization error. Remove the variable and restart to restore single-GPU operation.
+**Experimental Windows hybrid graphics** — Set `LARP_FSR_IGPU=1` before launch to run the selected FSR effects on a separate D3D12 UMA adapter. With this flag alone, the result returns to the discrete GPU for overlay composition and presentation. Both adapters need shared heaps and fences. If no compatible secondary adapter is available, FSR reports an initialization error. Remove the variable and restart to restore single-GPU operation.
 
 The [DUI launcher](scripts/run-dui.bat) enables direct presentation and the combined city settings described below. All overrides apply to this process only.
 
@@ -192,7 +240,7 @@ The iGPU holds FSR history and working textures. The render GPU still needs the 
 
 **Direct iGPU presentation on the internal display** — The launcher sets `LARP_FSR_DIRECT=1` and `LARP_FSR_IGPU=1`. The profile uses Series S at native 1280×720, SDR, RCAS sharpening, FSR 2× frame generation and a 1920×1080 display surface. Ultrawide is disabled to keep the render size fixed.
 
-The discrete GPU sends the finished scene, depth, motion vectors and separate HUD to the integrated GPU. With `LARP_FSR_DIRECT_HUD=1`, the batch reduces the game's 4K RGBA8 HUD to 1080p for transfer using one reusable 8 MiB render target. Set that switch to 0 to transfer the original HUD. The integrated GPU runs temporal upscaling after post-processing, then interpolation, HUD composition and DXGI presentation. The game still uses discrete GPU memory for rendering and guide copies. The display queue waits for the transfer. The render queue never waits for a return copy. Windows may transfer the result between adapters if the window is on a screen wired to the discrete GPU.
+In the [direct path](#how-a-frame-reaches-the-laptop-display), `LARP_FSR_DIRECT_HUD=1` reduces the game's 4K RGBA8 HUD to 1080p before transfer using one reusable 8 MiB render target. Set that switch to 0 to transfer the original HUD. The display queue waits for the transfer. The render queue never waits for a return copy.
 
 This experimental path uses the final SDR image without the game's earlier reactive masks. Fine detail, transparency and motion can look different. Menus and frames without matching guides use a spatial stretch. Look for `direct DXGI swap chain`, `one-way upscale submitted` and `generated presents/s` in `logs/fsr-city-rc4.log`. The latter counts successful DXGI calls, which can differ from physical refreshes. To switch back, close the game and start the executable without the batch file.
 
